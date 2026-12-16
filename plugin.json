@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "Symbol Map Import",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Import linker maps and text symbol lists",
+  "longdescription": "Applies a linker map or a text symbol list to the open view: names every symbol, creates functions for code symbols and data variables for data symbols with a stated size or type, and applies everything as one undo step with a Markdown report. Names you gave and imports are never overwritten.\n\n## Features\n\n- Reads Microsoft LINK /MAP files (also without the Rva+Base column), GNU ld and LLVM lld -Map files, Arm armlink (Keil) symbol tables, IAR ILINK and TI linker maps, splat symbol_addrs.txt, decomp-toolkit symbols.txt and plain lists (nm and System.map, n64sym, Project64 .sym, Ghidra ImportSymbolsScript), detected from the file.\n- Places the addresses in the view as listed, moved from the preferred load address to the image base, by equally named sections, as offsets from the image base or by an offset you type, and checks the fit on a sample: automatic mode changes nothing unless a mapping places at least half of the sampled symbols, or nearly all sampled functions, in the view.\n- Creates Thumb functions on the Thumb platform (armlink, IAR and TI maps, and odd function addresses in lld maps and nm lists), defines integer, float, string or byte-array data variables, demangles names with the demanglers Binary Ninja has, and reports aliases, overlays, kept names and symbols outside the view.\n- Keeps names you gave (tagged Map Name Kept), imports and existing data variables, replaces automatic names unless told not to, and updates the names an earlier import applied when a newer map is imported. Delphi and C++Builder, CodeWarrior and x64dbg files are declined with a pointer to the tools that read them (Delphinja, the GameCube symbol map loader, x64dbgbinja); Open Watcom maps are recognized and declined.\n\n## Usage\n\nUse Plugins > Symbol Map Import > Import Map or Symbol File... (applies the file as one undo step) or Preview Map or Symbol File (No Changes)... (shows the report only). Choose the file and how to place its addresses: Automatic (closest fit), As listed in the file, or Add an offset.... The work runs in the background with Cancel; cancelling while changes are written undoes all of them. Settings are under Settings > Symbol Map Import.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
