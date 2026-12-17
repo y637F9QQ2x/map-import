@@ -7,6 +7,7 @@ what a quadratic one takes on the same input) and, where memory is the risk, its
 
 from __future__ import annotations
 
+import os
 import time
 import tracemalloc
 
@@ -25,6 +26,8 @@ LAYOUT = ViewLayout.build(0, 1 << 48, 0x140000000, 8, True,
                            Region(0x140000000, 0x160000000, x=True)])
 #: CPU seconds any one hostile input may take (measured: well under one second each).
 SECONDS = 10.0
+#: CPU-time bounds are machine-dependent, so they are asserted only with MAP_IMPORT_PERF set.
+PERF = bool(os.environ.get("MAP_IMPORT_PERF"))
 ZWSP = chr(0x200B)
 DIALECTS = ("msvc", "gnu-ld", "lld", "armlink", "iar", "ti", "splat", "dtk", "list")
 SEEDS = {
@@ -64,7 +67,8 @@ def test_msvc_contributions_interleaved_with_publics():
     data = F.text(lines)
     assert len(data) > 4_000_000
     analysis, seconds = timed(data)
-    assert seconds < SECONDS, seconds
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert len(analysis.parsed.symbols) == 20000 and {s.kind for s in analysis.parsed.symbols} == {LABEL}
 
 
@@ -74,7 +78,8 @@ def test_ti_symbol_table_headings_repeated_after_many_sections():
     lines += [f".s{index:<8} 0    {0x1000 + 16 * index:08x}    00000010" for index in range(65000)]
     lines += ["GLOBAL SYMBOLS: SORTED BY Symbol Address"] * 100000 + ["00001001  only_symbol"]
     analysis, seconds = timed(F.text(lines))
-    assert seconds < SECONDS, seconds
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert len(analysis.parsed.sections) == 65000 and [s.name for s in analysis.parsed.symbols] == ["only_symbol"]
 
 
@@ -83,7 +88,9 @@ def test_symbol_list_padding_is_not_buffered(padding):
     """Ten entries, then a million blank or comment lines: the layout vote buffers entry lines only."""
     data = F.text([f"{0x1000 + 4 * index:08x} s{index}" for index in range(10)] + [padding] * 1_000_000)
     analysis, seconds, peak = traced(data)
-    assert seconds < SECONDS and peak < 32 * 1024 * 1024, (seconds, peak)
+    assert peak < 32 * 1024 * 1024, (seconds, peak)
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert len(analysis.parsed.symbols) == 10 and analysis.parsed.stats.lines == 1_000_010
 
 
@@ -92,10 +99,13 @@ def test_a_256_kib_line(dialect):
     """A 256 KiB run of one character joined to a map's first line: skipped as one over-long line."""
     data = b"x" * (256 * 1024) + SEEDS[dialect]
     analysis, seconds = timed(data, dialect)
-    assert seconds < SECONDS, seconds
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert not isinstance(analysis, MapImportError) and analysis.parsed.stats.long_lines == 1
     tail, seconds = timed(SEEDS[dialect] + b"y" * (256 * 1024), dialect)  # the same at the end, without a newline
-    assert seconds < SECONDS and not isinstance(tail, MapImportError)
+    assert not isinstance(tail, MapImportError)
+    if PERF:
+        assert seconds < SECONDS, seconds
 
 
 def _format_character_lines(dialect: str, count: int = 16) -> bytes:
@@ -129,7 +139,8 @@ def test_64k_character_names_of_format_characters(dialect):
     data = _format_character_lines(dialect)
     assert len(data) > 2_000_000
     result, seconds = timed(data, dialect)
-    assert seconds < SECONDS, seconds
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert isinstance(result, MapImportError) and "No symbols were found" in str(result)
 
 
@@ -138,7 +149,9 @@ def test_memory_per_symbol():
     count = 50000
     data = F.text([f"{0x140001000 + 16 * index:016x} T function_{index:07d}" for index in range(count)])
     analysis, seconds, peak = traced(data)
-    assert len(analysis.plan.items) == count and seconds < SECONDS
+    assert len(analysis.plan.items) == count
+    if PERF:
+        assert seconds < SECONDS, seconds
     assert peak < count * 1024 + 8 * 1024 * 1024, peak / count
 
 

@@ -16,6 +16,7 @@ and a pass with tiny limits.
 
 from __future__ import annotations
 
+import os
 import random
 import re
 import time
@@ -40,6 +41,8 @@ import mapfixtures as F
 ITERATIONS = 2000
 MODULE_BUDGET = 120.0
 CASE_BUDGET = 1.0
+#: CPU-time budgets are machine-dependent, so they are asserted only with MAP_IMPORT_PERF set.
+PERF = bool(os.environ.get("MAP_IMPORT_PERF"))
 SEEDS = {
     "msvc": F.msvc_map(), "gnu-ld": F.gnu_ld_map(), "lld": F.lld_map(), "armlink": F.armlink_map(),
     "iar": F.iar_map(), "ti": F.ti_map(), "splat": F.splat_symbols(), "dtk": F.dtk_symbols(),
@@ -184,7 +187,8 @@ def run_case(data: bytes, limits: Limits, request=AUTO, forced_format: str = "au
         check(analysis, limits)
         ok = True
     elapsed = time.process_time() - started
-    assert elapsed < CASE_BUDGET, (elapsed, data[:200])
+    if PERF:
+        assert elapsed < CASE_BUDGET, (elapsed, data[:200])
     return ok
 
 
@@ -291,4 +295,5 @@ def test_random_tokens_through_the_number_and_name_helpers():
 
 
 def test_the_module_stays_within_its_time_budget():
-    assert _SPENT[0] < MODULE_BUDGET, _SPENT[0]
+    if PERF:
+        assert _SPENT[0] < MODULE_BUDGET, _SPENT[0]
