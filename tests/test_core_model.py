@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import unicodedata
+
 import pytest
 
+from map_import.core import model
 from map_import.core.errors import AnalysisCancelled, LimitError
 from map_import.core.model import (DATA, FUNCTION, GLOBAL, LABEL, LOCAL, MAX_DEMANGLE_CHARS, POLL_WORK, SECTION_CODE,
                                    SECTION_DATA, UNKNOWN, Collector, MapSection, MapSymbol, clean_name,
@@ -36,6 +39,60 @@ def test_clean_name_strips_control_and_format_characters():
     assert clean_name("ab\x01cdef", 3) == ("abc", True)
     assert clean_name("ns::f(int, char)", 100) == ("ns::f(int, char)", False)
     assert clean_name("\x01\x02", 10) == ("", False)
+
+
+@pytest.mark.parametrize("filler", ["\x01", "\u200b"])
+def test_clean_name_examines_a_bounded_prefix(monkeypatch, filler):
+    """Dropped characters do not count toward the limit, so the scan is capped at limit * 4 + 16 characters."""
+    calls = []
+
+    class Counting:
+        @staticmethod
+        def category(char):
+            calls.append(char)
+            return unicodedata.category(char)
+
+    monkeypatch.setattr(model, "unicodedata", Counting)
+    assert clean_name(filler * 60000, 256) == ("", True)
+    assert len(calls) == 256 * 4 + 16
+    calls.clear()
+    assert clean_name(".text." + filler * 30000 + "x" * 30000, 256) == (".text.", True)
+    assert len(calls) == 256 * 4 + 16
+    assert clean_name(filler * 100 + "abc", 256) == ("abc", False)  # within the examined prefix: nothing is lost
+    assert clean_name("a" + filler * (256 * 4 + 15), 256) == ("a", False)
+
+
+def test_shared_names_that_need_the_slow_scan_are_cleaned_once(monkeypatch):
+    """A section or origin name that is not plain printable text (private-use or unassigned characters are kept,
+    so a reader's cleaned copy still is not) is scanned once, not once per symbol that carries it."""
+    calls = [0]
+
+    class Counting:
+        @staticmethod
+        def category(char):
+            calls[0] += 1
+            return unicodedata.category(char)
+
+    monkeypatch.setattr(model, "unicodedata", Counting)
+    section = ".text." + "" * 200
+    origin = "a.o" + "͸" * 200 + "\x01"
+    collector = Collector("gnu-ld", "t")
+    for index in range(5000):
+        collector.symbol(f"s{index}", 0x1000 + index, section=section, origin=origin, overlay="rom:",
+                         line=index + 1)
+    collector.amend(0, section=section)
+    parsed = collector.finish()
+    assert calls[0] < 1000
+    assert {(s.section, s.origin, s.overlay) for s in parsed.symbols} == {
+        (section, "a.o" + "͸" * 200, "rom:")}
+    assert collector.shared_name("  main  ", 10) == "main"  # plain printable text takes the fast path
+    for index in range(model.SHARED_NAMES * 3):  # the memory of cleaned names stays bounded
+        assert collector.shared_name(f"n{index}\x01", 16) == f"n{index}"
+    assert len(collector._shared) <= model.SHARED_NAMES
+    calls[0] = 0
+    long_name = "" * 2000  # longer than limit * 4 + 16: not remembered, its scan bounded by clean_name
+    assert collector.shared_name(long_name, 256) == "" * 256 == collector.shared_name(long_name, 256)
+    assert calls[0] == 2 * 257 and (long_name, 256) not in collector._shared
 
 
 @pytest.mark.parametrize("name, mangled", [

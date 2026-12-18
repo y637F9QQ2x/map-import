@@ -5,7 +5,7 @@ from __future__ import annotations
 import unicodedata
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .errors import AnalysisCancelled, LimitError
 from .text import Limits
@@ -136,14 +136,18 @@ class ParsedMap:
 def clean_name(raw: str, max_chars: int) -> Tuple[str, bool]:
     """``raw`` without control, format and line-separator characters, trimmed, cut to ``max_chars``.
 
-    Returns ``(name, truncated)``.
+    Returns ``(name, truncated)``.  At most ``max_chars * 4 + 16`` characters
+    are examined (dropped characters do not count toward ``max_chars``), so a
+    long run of them costs bounded work; a name with characters left
+    unexamined counts as truncated.
     """
     text = raw.strip()
     if len(text) <= max_chars and text.isprintable():
         return text, False
     out: List[str] = []
-    truncated = False
-    for char in text:
+    examined = max_chars * 4 + 16
+    truncated = len(text) > examined
+    for char in text[:examined]:
         if unicodedata.category(char) in _DROP_CATEGORIES:
             continue
         if len(out) >= max_chars:
@@ -245,6 +249,8 @@ def split_signature(name: str, max_chars: int = 4096) -> Tuple[str, str]:
 
 #: Units of work (symbols revisited after the parse, ...) between two cancellation polls of :meth:`Collector.poll`.
 POLL_WORK = 4096
+#: Cleaned section, origin and overlay names a :class:`Collector` remembers (see :meth:`Collector.shared_name`).
+SHARED_NAMES = 64
 
 
 class Collector:
@@ -274,6 +280,7 @@ class Collector:
         self._symbols: List[MapSymbol] = []
         self._sections: List[MapSection] = []
         self._warnings: List[str] = []
+        self._shared: Dict[Tuple[str, int], str] = {}
 
     @property
     def symbol_count(self) -> int:
@@ -321,6 +328,28 @@ class Collector:
     def clean(self, raw: str, limit: int) -> str:
         return clean_name(raw, limit)[0]
 
+    def shared_name(self, raw: str, limit: int) -> str:
+        """``raw`` cleaned and cut to ``limit`` characters like :func:`clean_name`, for a section, origin or overlay.
+
+        Many symbols share such a name, so one that is not plain printable
+        text (which takes the per-character scan) is cleaned once and
+        remembered: the last :data:`SHARED_NAMES` of them, each at most
+        ``limit * 4 + 16`` characters long (a longer one is cleaned each time,
+        within the bounded scan of :func:`clean_name`).
+        """
+        text = raw.strip()
+        if len(text) <= limit and text.isprintable():
+            return text
+        key = (raw, limit)
+        cleaned = self._shared.get(key)
+        if cleaned is None:
+            cleaned = clean_name(raw, limit)[0]
+            if len(raw) <= limit * 4 + 16:
+                if len(self._shared) >= SHARED_NAMES:
+                    self._shared.clear()
+                self._shared[key] = cleaned
+        return cleaned
+
     def symbol(self, raw_name: str, address: Optional[int], *, location: Optional[Tuple[int, int]] = None,
                kind: str = UNKNOWN, size: Optional[int] = None, section: Optional[str] = None,
                thumb: bool = False, data_type: Optional[str] = None, binding: str = GLOBAL, origin: str = "",
@@ -344,7 +373,7 @@ class Collector:
         if binding == LOCAL:
             self.locals += 1
         self._symbols.append(_map_symbol(name, address, location, kind, size, section, thumb, data_type, binding,
-                                         origin, overlay, line))
+                                         origin, overlay, line, self.shared_name))
         return True
 
     def symbol_at(self, index: int) -> MapSymbol:
@@ -369,7 +398,7 @@ class Collector:
         if kind is not None:
             changes["kind"] = kind
         if section is not None:
-            changes["section"] = clean_name(section, MAX_SECTION_NAME)[0] or None
+            changes["section"] = self.shared_name(section, MAX_SECTION_NAME) or None
         if thumb is not None:
             changes["thumb"] = bool(thumb)
         if changes:
@@ -406,16 +435,18 @@ class Collector:
 
 def _map_symbol(name: str, address: Optional[int], location: Optional[Tuple[int, int]], kind: str,
                 size: Optional[int], section: Optional[str], thumb: bool, data_type: Optional[str], binding: str,
-                origin: Optional[str], overlay: Optional[str], line: int) -> MapSymbol:
+                origin: Optional[str], overlay: Optional[str], line: int,
+                clean: Callable[[str, int], str]) -> MapSymbol:
     """A :class:`MapSymbol` with its optional fields settled: a size out of range, an unknown data type and empty
-    texts become ``None`` (``""`` for the origin); section, origin and overlay names are cleaned and capped."""
+    texts become ``None`` (``""`` for the origin); section, origin and overlay names are cleaned and capped by
+    ``clean`` (:meth:`Collector.shared_name`)."""
     if size is not None and not 0 < size < ADDRESS_LIMIT:
         size = None
     if data_type is not None and data_type not in DATA_TYPES and not _custom_type(data_type):
         data_type = None
-    section = clean_name(section, MAX_SECTION_NAME)[0] or None if section else None
-    origin = clean_name(origin, MAX_ORIGIN)[0] if origin else ""
-    overlay = clean_name(overlay, MAX_OVERLAY)[0] or None if overlay else None
+    section = clean(section, MAX_SECTION_NAME) or None if section else None
+    origin = clean(origin, MAX_ORIGIN) if origin else ""
+    overlay = clean(overlay, MAX_OVERLAY) or None if overlay else None
     return MapSymbol(name, address, location, kind, size, section, bool(thumb), data_type, binding, origin, overlay,
                      line)
 

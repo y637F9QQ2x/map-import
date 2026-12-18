@@ -487,6 +487,23 @@ def list_nm(*, sizes: bool = False, kallsyms: bool = False) -> bytes:
     return text(lines)
 
 
+#: ``(address, size or None, letter, name)`` of :func:`list_nm_mixed`, in the order ``nm`` prints them.
+NM_MIXED = (
+    (0x4010, None, "B", "__bss_start"), (0x4010, 0x1, "b", "completed.0"), (0x4000, 0x4, "D", "counter"),
+    (0x4010, None, "D", "_edata"), (0x4018, None, "B", "_end"), (0x1168, None, "T", "_fini"),
+    (0x1000, None, "T", "_init"), (0x2000, 0x4, "R", "_IO_stdin_used"), (0x1139, 0xB, "T", "main"),
+    (0x1150, 0x16, "t", "hidden"), (0x1040, 0x26, "T", "_start"), (0x3D00, 0x18, "V", "vtable for K"),
+    (0x3D20, None, "V", "typeinfo name for K"), (0x11A0, 0x20, "t", "sq(int, int) [clone .constprop.0]"),
+)
+
+
+def list_nm_mixed(rows=NM_MIXED) -> bytes:
+    """``nm -S -C --defined-only`` output as GNU binutils prints it: the size column only for symbols whose size
+    is not zero, so lines with and without it mix in one list."""
+    return text([f"{address:016x} {size:016x} {letter} {name}" if size else f"{address:016x} {letter} {name}"
+                 for address, size, letter, name in rows])
+
+
 def list_ghidra() -> bytes:
     return text(["main 00401000 f", "counter ram:0x00404010 l", "label_only 0x00401200", "data_thing 00404020 l"])
 

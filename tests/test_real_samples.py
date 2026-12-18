@@ -12,7 +12,8 @@
   the minimum symbol count and the listed symbols.
 * ``MAP_IMPORT_PERF=1`` parses and plans a synthetic GNU ld map with
   2,000,000 symbols and a Microsoft map with 1,000,000 lines within CPU-time
-  and memory bounds.
+  and memory bounds (and turns on the CPU-time budgets of the fuzz and
+  scale tests).
 """
 
 from __future__ import annotations

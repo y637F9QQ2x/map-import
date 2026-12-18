@@ -26,7 +26,7 @@ from .core.importer import AS_LISTED, AUTO, analyze
 from .core.model import FUNCTION
 from .core.plan import PlanOptions
 from .core.rebase import MappingRequest
-from .core.report import ReportContext, markdown_report, plaintext_report, previous_import, state_record
+from .core.report import ReportContext, markdown_report, plain, plaintext_report, previous_import, state_record
 from .core.text import Limits, parse_offset
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "ImportTask", "Options", "import_command",
@@ -154,6 +154,26 @@ def _base_name(path: str) -> str:
     return str(path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "map"
 
 
+def _display_name(path: Any) -> str:
+    """The base name of ``path`` (str, bytes or path-like) as shown in messages, the report and the stored record.
+
+    Bytes are decoded as the file system does; lone surrogates (undecodable
+    bytes on Linux, unpaired UTF-16 halves on Windows) and control and format
+    characters are dropped, because Binary Ninja encodes every text it is
+    given as strict UTF-8.
+    """
+    try:
+        text = os.fspath(path)
+    except TypeError:
+        text = str(path)
+    if isinstance(text, bytes):
+        try:
+            text = os.fsdecode(text)
+        except UnicodeDecodeError:  # Windows decodes bytes paths as strict UTF-8
+            text = text.decode("utf-8", "replace")
+    return plain(_base_name(text), 256) or "map"
+
+
 def _view_name(bv) -> str:
     return _base_name(str(getattr(getattr(bv, "file", None), "filename", "") or "view"))
 
@@ -169,7 +189,7 @@ def _notify(text: str, *, level: str = "info") -> None:
 
 def check_file(path: str, limit: int) -> Optional[str]:
     """Why ``path`` cannot be imported (missing, a directory, too large), or ``None`` when it can be read."""
-    name = _base_name(path)
+    name = _display_name(path)
     try:
         info = os.stat(path)
     except OSError as exc:
@@ -206,7 +226,7 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
     Raises :class:`ParseError` (and subclasses), ``OSError`` and
     :class:`AnalysisCancelled`; a cancel while applying is reported instead.
     """
-    name = _base_name(path)
+    name = _display_name(path)
     data = read_file(path, limits.max_input_bytes)
     layout = adapter.layout_from_view(bv)
     plan_options = options.plan_options()
@@ -303,7 +323,7 @@ class ImportTask(bn.BackgroundTaskThread):
 
     def __init__(self, bv, path: str, request: MappingRequest = AUTO, *, dry_run: bool = False,
                  options: Optional[Options] = None, limits: Limits = Limits()) -> None:
-        super().__init__(f"{MENU}: {'previewing' if dry_run else 'importing'} {_base_name(path)}", True)
+        super().__init__(f"{MENU}: {'previewing' if dry_run else 'importing'} {_display_name(path)}", True)
         self.bv = bv
         self.path = path
         self.request = request
@@ -321,7 +341,7 @@ class ImportTask(bn.BackgroundTaskThread):
         return bool(self.cancelled)
 
     def run(self) -> None:
-        name = _base_name(self.path)
+        name = _display_name(self.path)
         try:
             self.result = execute(self.bv, self.path, self.request, dry_run=self.dry_run, options=self.options,
                                   limits=self.limits, progress=self._progress, cancelled=self._cancelled)
@@ -360,7 +380,8 @@ def run_import(bv, path: str, dry_run: bool = False, offset: Optional[int] = Non
     if key is None:
         raise RuntimeError(f"{MENU} is already running on this view")
     try:
-        return execute(bv, os.fspath(path), request, dry_run=dry_run, options=Options.from_settings(bv), show=False)
+        return execute(bv, os.fsdecode(os.fspath(path)), request, dry_run=dry_run, options=Options.from_settings(bv),
+                       show=False)
     finally:
         _release(key)
 

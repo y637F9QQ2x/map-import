@@ -42,8 +42,10 @@ from the `Symbol Map Import` logger.
     as labels; discarded and debug sections are skipped.
   - LLVM lld `-Map` (ELF): 32- and 64-bit column layouts with or without the
     LMA column (also the older zero-padded layout), symbol sizes from the
-    size column, assignments as labels, Arm mapping symbols (`$a`, `$t`,
-    `$d`, `$x`) skipped.
+    size column, assignments of `.` or of a plain number as labels (lld
+    prints the location counter, not the value, so assignments of other
+    expressions are counted as link-time constants and skipped), Arm mapping
+    symbols (`$a`, `$t`, `$d`, `$x`) skipped.
   - Arm armlink (Keil): local and global symbol tables, `Thumb Code` entries
     as Thumb functions at the even address, data sizes, execution regions.
   - IAR ILINK: the entry list with long names on their own line, `'` digit
@@ -57,9 +59,11 @@ from the `Symbol Map Import` logger.
   `rom:`/`segment:` overlays, `ignore:true`), decomp-toolkit `symbols.txt`
   (sections, types, scopes, sizes, element types), and one-symbol-per-line
   lists: `address name` (n64sym), `address [size] letter name` (`nm`,
-  `nm -S`, `nm -C` with demangled names such as `ns::K::f(int) const`,
-  `System.map`, `/proc/kallsyms`), `name address [f|l]` (Ghidra
-  ImportSymbolsScript) and `address,type,name` (Project64 `.sym`).
+  `nm -S` with or without the size column on each line, `nm -C` with
+  demangled names such as `ns::K::f(int) const` and GCC clones such as
+  `f(int) [clone .cold]`, `System.map`, `/proc/kallsyms`),
+  `name address [f|l]` (Ghidra ImportSymbolsScript) and
+  `address,type,name` (Project64 `.sym`).
 - **Address mapping with a fit check.** The addresses can be taken as listed,
   moved from the map's preferred load address to the view's image base
   (a rebased PE), moved by the most common difference between equally named
@@ -280,16 +284,19 @@ pipeline on mutated maps, with and without format detection; each reader
 receives at least 2000 mutated inputs, and the symbol-list reader 2000 more
 per list layout. Scale tests feed every reader megabytes of hostile
 constructs (interleaved tables, repeated headings, padding, very long lines
-of format characters) under time and memory bounds. Tests that need
-something outside the repository are skipped unless an environment variable
-turns them on:
+of format characters, long names shared by many symbols) and check
+functional limits (results, counts of the work done) and traced memory.
+CPU time depends on the machine, so the CPU-time bounds of the scale tests
+and the per-case and per-module CPU budgets of the fuzz tests are asserted
+only with `MAP_IMPORT_PERF=1`. Tests that need something outside the
+repository are skipped unless an environment variable turns them on:
 
 | Variable | Effect |
 |---|---|
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in and the plugin's calls with its sources (the usual install locations are tried without it). |
 | `MAP_IMPORT_TOOLCHAIN` | `1`: builds a small C program with the tool chains on `PATH` (gcc with GNU ld, clang with lld, arm-none-eabi-gcc, MSVC) and compares their maps with `nm -S`. |
 | `MAP_IMPORT_SAMPLES` | A directory: reads every file that has a `<name>.expect.json` sidecar and checks the format and the listed symbols. |
-| `MAP_IMPORT_PERF` | `1`: parses and plans a synthetic GNU ld map with 2,000,000 symbols and a Microsoft map with 1,000,000 lines within time and memory bounds. |
+| `MAP_IMPORT_PERF` | `1`: also asserts the CPU-time budgets of the fuzz and scale tests, and parses and plans a synthetic GNU ld map with 2,000,000 symbols and a Microsoft map with 1,000,000 lines within time and memory bounds. |
 
 ## License
 

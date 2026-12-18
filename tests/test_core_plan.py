@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 
+from map_import.core import plan as plan_module
 from map_import.core.errors import AnalysisCancelled
 from map_import.core.model import DATA, FUNCTION, GLOBAL, LABEL, LOCAL, UNKNOWN, WEAK, MapSymbol
 from map_import.core.plan import (KEPT_OUTCOMES, OUTCOMES, WRITE_OUTCOMES, Decision, Existing, PlanOptions,
@@ -160,6 +163,140 @@ def test_planning_polls_every_1024_symbols_then_every_1024_addresses():
     items += [item("alias", 0x1000, LABEL, line=3000)]  # 3001 symbols, 3000 addresses
     plan = build_plan(items, layout(), should_cancel=lambda: asked.append(1) or False)
     assert len(plan.items) == 3000 and plan.aliases_total == 1 and len(asked) == 3 + 3
+
+
+WIDE = Region(0x100000, 0x100000 + (1 << 24), x=True)
+
+
+def wide_layout():
+    return ViewLayout.build(0x100000, 0x100000 + (1 << 24), 0x100000, 4, False, [WIDE])
+
+
+def many_symbols(count, rng):
+    """``count`` symbols over ``count // 3`` addresses (aliases with repeated names, every kind, size and binding)."""
+    kinds = (FUNCTION, DATA, LABEL, UNKNOWN)
+    bindings = (GLOBAL, WEAK, LOCAL)
+    return [item(f"n{rng.randrange(count // 2)}", 0x100000 + 16 * rng.randrange(count // 3), rng.choice(kinds),
+                 line=index + 1, size=rng.choice((None, 4)), binding=rng.choice(bindings))
+            for index in range(count)]
+
+
+def test_plans_of_shuffled_and_ordered_input_are_identical():
+    """More than 65,536 symbols out of address order are ordered in chunks and merged: the same plan as from a
+    sorted input (equal addresses keep their file order)."""
+    rng = random.Random("map-import:plan:shuffle")
+    symbols = many_symbols(100_000, rng)
+    ordered = sorted(symbols, key=lambda resolved: resolved.address)
+    shuffled = list(symbols)
+    rng.shuffle(shuffled)
+    expected = build_plan(ordered, wide_layout())
+    assert len(expected.items) > 20_000 and expected.aliases_total > 30_000
+    for variant in (symbols, shuffled):
+        plan = build_plan(variant, wide_layout())
+        assert plan.items == expected.items and plan.aliases_total == expected.aliases_total
+
+
+def test_sorting_many_unordered_symbols_polls_cancel(monkeypatch):
+    """The address sort of 200,000 unordered symbols is not one uninterrupted call: cancel is asked during it."""
+    rng = random.Random("map-import:plan:poll")
+    symbols = [item(f"f{index}", 0x100000 + 16 * index, FUNCTION, line=index + 1) for index in range(200_000)]
+    rng.shuffle(symbols)
+    asked = []
+    at_pick = []
+    real_pick = plan_module._pick
+
+    def pick(*args):
+        at_pick.append(len(asked))
+        return real_pick(*args)
+
+    monkeypatch.setattr(plan_module, "_pick", pick)
+    plan = build_plan(symbols, wide_layout(), should_cancel=lambda: asked.append(1) or False)
+    placing = -(-len(symbols) // 1024)  # one poll per block of 1024 symbols while they are placed
+    assert len(plan.items) == 200_000 and at_pick[0] > placing + 100
+    later = []
+    with pytest.raises(AnalysisCancelled):
+        build_plan(symbols, wide_layout(), should_cancel=lambda: len(later) > placing + 50 or later.append(1))
+    assert len(at_pick) == 1  # cancelled while ordering, before the addresses were picked
+
+
+def test_placed_symbols_are_freed_in_slices(monkeypatch):
+    """The placed entries (millions, scattered once sorted) are freed 65,536 at a time with cancel asked in between,
+    not by one uninterrupted list deallocation when planning returns."""
+    asked = []
+    placed = [(index, None, None) for index in range(200_000)]
+    plan_module._drop(placed, lambda: asked.append(len(placed)))
+    assert placed == [] and asked == [200_000, 200_000 - 65536, 200_000 - 2 * 65536]
+    dropped = []
+    real_drop = plan_module._drop
+
+    def spy(inside, poll):
+        dropped.append(len(inside))
+        real_drop(inside, poll)
+
+    monkeypatch.setattr(plan_module, "_drop", spy)
+    symbols = [item(f"f{index}", 0x100000 + 16 * index, FUNCTION, line=index + 1) for index in range(70_000)]
+    assert len(build_plan(symbols, wide_layout()).items) == 70_000 and dropped == [70_000]
+
+
+def test_many_names_at_one_address_are_ranked_without_a_full_sort():
+    """Thousands of symbols at one address: the primary and aliases are those a full sort by priority gives, and
+    cancel is asked while they are ranked."""
+    rng = random.Random("map-import:plan:group")
+    kinds = (FUNCTION, DATA, LABEL, UNKNOWN)
+    group = [item(f"n{rng.randrange(1500)}", 0x1100, rng.choice(kinds), line=rng.randrange(1, 50),
+                  size=rng.choice((None, 4)), binding=rng.choice((GLOBAL, WEAK, LOCAL))) for _ in range(5000)]
+    ranked = sorted(group, key=plan_module._priority)  # stable: file order on ties
+    names = []
+    seen = {ranked[0].symbol.name}
+    for resolved in ranked[1:]:
+        if resolved.symbol.name not in seen:
+            seen.add(resolved.symbol.name)
+            names.append(resolved.symbol.name)
+    asked = []
+    plan = build_plan(group, layout(), should_cancel=lambda: asked.append(1) or False)
+    assert len(plan.items) == 1 and plan.items[0].name == ranked[0].symbol.name
+    assert plan.items[0].aliases == tuple(names[:16]) and plan.aliases_total == len(names)
+    assert plan.alias_examples == ((0x1100, ranked[0].symbol.name, tuple(names[:16])),)
+    assert len(asked) > 5 + 1 + 1  # placing (5 blocks) and picking (1 address) alone ask 6 times
+
+
+def test_overlay_conflicts_list_the_first_names_without_sorting_all():
+    group = [item(f"name_{index:05d}", 0x1100, FUNCTION, overlay=f"rom:{index % 2}") for index in range(3000)]
+    random.Random("map-import:plan:overlay").shuffle(group)
+    plan = build_plan(group, layout())
+    assert plan.items == () and plan.overlay_conflicts == 1
+    assert plan.overlay_examples == ((0x1100, tuple(f"name_{index:05d}" for index in range(16))),)
+
+
+def test_overlay_conflict_examples_are_capped():
+    symbols = [item(f"ovl_{address:x}_{side}", address, FUNCTION, overlay=f"rom:{side}")
+               for address in range(0x1000, 0x1000 + 16 * 60, 16) for side in (0, 1)]
+    plan = build_plan(symbols, layout())
+    assert plan.items == () and plan.overlay_conflicts == 60 and len(plan.overlay_examples) == 50
+    assert plan.overlay_examples[0] == (0x1000, ("ovl_1000_0", "ovl_1000_1"))
+
+
+@pytest.mark.parametrize("overlays", [("rom:0", "rom:1"), (None,)])
+def test_ranking_a_large_group_asks_cancel_between_slices(overlays):
+    """A group of 5000 symbols at one address is ranked 1024 symbols at a time, cancel asked in between, whether
+    its overlays conflict (the first names are still listed) or not (the aliases are still ranked)."""
+    group = [item(f"name_{index:05d}", 0x1100, FUNCTION, line=index + 1, overlay=overlays[index % len(overlays)])
+             for index in range(5000)]
+    random.Random("map-import:plan:slices").shuffle(group)
+    # placing (5 blocks of 1024 symbols), picking (1 address) and gathering its symbols (at 1024, 2048, 3072, 4096)
+    before_ranking = 5 + 1 + 4
+    asked = []
+    plan = build_plan(group, layout(), should_cancel=lambda: asked.append(1) or False)
+    assert len(asked) >= before_ranking + 5
+    if len(overlays) > 1:
+        assert plan.overlay_conflicts == 1
+        assert plan.overlay_examples == ((0x1100, tuple(f"name_{index:05d}" for index in range(16))),)
+    else:
+        assert plan.items[0].name == "name_00000" and plan.aliases_total == 4999
+        assert plan.items[0].aliases == tuple(f"name_{index:05d}" for index in range(1, 17))
+    calls = []
+    with pytest.raises(AnalysisCancelled):
+        build_plan(group, layout(), should_cancel=lambda: len(calls) > before_ranking + 1 or calls.append(1))
 
 
 def planned(kind=FUNCTION, var_size=None, name="main", short=None):

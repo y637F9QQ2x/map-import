@@ -139,6 +139,38 @@ def test_bytes_paths_are_accepted(write):
     assert plugin.import_command(view).completed
 
 
+def test_run_import_names_a_bytes_path_by_its_decoded_base_name(write):
+    view = V.pe_x64()
+    result = plugin.run_import(view, os.fsencode(write(F.msvc_map(), "fw.map")))
+    assert result["file"] == "fw.map" and result["applied"]
+    assert result["report"].startswith("# Symbol Map Import: fw.map")
+    assert view.query_metadata("map_import.state")["imports"][0]["file"] == "fw.map"
+    assert plugin._display_name(b"/maps/fw\xff.map") in ("fw\ufffd.map", "fw.map")  # Windows: strict UTF-8
+    assert plugin._display_name(b"") == "map" and plugin._display_name(12) == "12"
+
+
+def test_names_binary_ninja_cannot_encode_are_cleaned(monkeypatch, tmp_path):
+    """A base name with a lone surrogate (undecodable bytes on Linux, an unpaired UTF-16 half on Windows): Binary
+    Ninja encodes every text as strict UTF-8, so the name in logs, titles, the report and the record is cleaned."""
+    for level in ("debug", "info", "warn", "error"):
+        def strict(text, *args, _real=getattr(bn, f"log_{level}")):
+            text.encode("utf-8")  # as Binary Ninja's cstr() does
+            return _real(text, *args)
+        monkeypatch.setattr(bn, f"log_{level}", strict)
+    data = F.msvc_map()
+    monkeypatch.setattr(plugin, "read_file", lambda path, limit: data)
+    path = str(tmp_path / "Steuerger\udce4t.map")
+    view = V.pe_x64()
+    result = plugin.run_import(view, path)
+    assert result["applied"] and result["file"] == "Steuergert.map"
+    assert view.query_metadata("map_import.state")["imports"][0]["file"] == "Steuergert.map"
+    task = plugin.ImportTask(view, path, dry_run=True)
+    task.progress.encode("utf-8")
+    task.start()
+    assert task.completed and task.result["file"] == "Steuergert.map"
+    assert all(text.encode("utf-8") for _level, text, _logger in bn.LOG)
+
+
 def test_uncertain_automatic_mapping_changes_nothing(write):
     view = V.pe_x64()
     bn.STATE["ui"] = True

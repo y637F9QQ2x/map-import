@@ -35,7 +35,7 @@ import re
 from array import array
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from .model import DATA, FUNCTION, SECTION_CODE, SECTION_DATA, UNKNOWN, Collector, kind_from_section
+from .model import DATA, FUNCTION, MAX_SECTION_NAME, SECTION_CODE, SECTION_DATA, UNKNOWN, Collector, kind_from_section
 from .text import parse_hex
 
 __all__ = ["TITLE", "linker_constant", "parse"]
@@ -140,6 +140,8 @@ def _section(collector: Collector, body: str, pending: Optional[str], sections: 
     if origin is None or length is None:
         return None
     page = int(match.group("page")) if match.group("page") else NO_PAGE
+    # Every symbol inside takes this name: clean it once here (as the section list keeps it), not once per symbol.
+    name = collector.clean(name, MAX_SECTION_NAME)
     if collector.section(name, start=origin, size=length, line=number) and length:
         sections.append((page, origin, origin + length, name))
     return None
@@ -169,14 +171,21 @@ def _symbol(collector: Collector, body: str, number: int) -> Optional[int]:
 
 
 def _classify(collector: Collector, index: _SectionIndex, indices: "array[int]", pages: "array[int]") -> None:
-    """Each symbol's section and kind; Thumb functions on Arm move to the even address."""
+    """Each symbol's section and kind; Thumb functions on Arm move to the even address.
+
+    The kind of each section is worked out once (many symbols share a section).
+    """
+    kinds: Dict[Optional[str], Optional[str]] = {}
     for position, symbol_index in enumerate(indices):
         collector.poll()
         address = collector.symbol_at(symbol_index).address
         if address is None:
             continue
         section = index.find(pages[position], address)
-        kind = kind_from_section(section)
+        if section in kinds:
+            kind = kinds[section]
+        else:
+            kind = kinds[section] = kind_from_section(section)
         if kind == SECTION_CODE:
             thumb = collector.arm_target and address & 1 == 1
             collector.amend(symbol_index, address=address & ~1 if thumb else address, kind=FUNCTION,

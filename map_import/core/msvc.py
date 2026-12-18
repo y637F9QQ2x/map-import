@@ -44,7 +44,7 @@ import bisect
 from array import array
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from .model import DATA, FUNCTION, GLOBAL, LABEL, LOCAL, UNKNOWN, Collector, MapSection
+from .model import ADDRESS_LIMIT, DATA, FUNCTION, GLOBAL, LABEL, LOCAL, UNKNOWN, Collector, MapSection
 from .text import parse_hex
 
 __all__ = ["TITLE", "parse"]
@@ -219,7 +219,9 @@ def _locate_sections(collector: Collector, segment_base: Dict[int, int]) -> None
     for section in collector.sections:
         base = segment_base.get(section.number) if section.number is not None else None
         if base is not None and section.offset is not None and section.start is None:
-            section = MapSection(section.name, section.number, base + section.offset, section.size, section.klass,
-                                 section.offset)
+            start = base + section.offset
+            if 0 <= start < ADDRESS_LIMIT:  # as Collector.section keeps it: a start past 64 bits stays unknown
+                section = MapSection(section.name, section.number, start, section.size, section.klass,
+                                     section.offset)
         updated.append(section)
     collector.replace_sections(updated)

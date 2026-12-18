@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from itertools import chain, islice
 from types import MappingProxyType
 from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
@@ -23,6 +24,8 @@ NAMES_KEY = "map_import.names"
 #: Most applied-name digests kept (32 MiB of metadata).
 MAX_NAME_DIGESTS = 4_000_000
 _DIGEST_BYTES = 8
+#: Digests packed by one C-level ``join``.
+_PACK_CHUNK = 65536
 #: Import records kept in the view's metadata.
 MAX_RECORDS = 16
 MAX_KEPT_ROWS = 200
@@ -313,13 +316,16 @@ def decode_names(value: Any) -> FrozenSet[bytes]:
 
 def encode_names(digests: AbstractSet[bytes], added: Iterable[bytes] = (), removed: AbstractSet[bytes] = frozenset()
                  ) -> bytes:
-    """Packed digests: ``digests`` without ``removed``, plus ``added`` (sorted; at most :data:`MAX_NAME_DIGESTS`).
+    """Packed digests: ``added``, then ``digests`` without ``removed`` (in no particular order; at most
+    :data:`MAX_NAME_DIGESTS`).
 
-    The newly added digests are kept first when the cap is reached.
+    The newly added digests are kept first when the cap is reached.  Nothing
+    is sorted, and the digests are packed :data:`_PACK_CHUNK` at a time, so
+    no single C-level call runs over the whole set (millions of digests).
     """
     fresh = {d for d in added if isinstance(d, bytes) and len(d) == _DIGEST_BYTES}
-    kept = sorted(d for d in digests if d not in removed and d not in fresh and len(d) == _DIGEST_BYTES)
-    chosen = sorted(fresh)[:MAX_NAME_DIGESTS]
-    chosen += kept[:MAX_NAME_DIGESTS - len(chosen)]
-    return b"".join(sorted(chosen))
+    kept = (d for d in digests if d not in removed and d not in fresh and len(d) == _DIGEST_BYTES)
+    chosen = chain(islice(fresh, MAX_NAME_DIGESTS), islice(kept, max(0, MAX_NAME_DIGESTS - len(fresh))))
+    chunks = list(iter(lambda: b"".join(islice(chosen, _PACK_CHUNK)), b""))
+    return b"".join(chunks)
 

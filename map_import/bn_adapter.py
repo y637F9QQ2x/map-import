@@ -37,9 +37,19 @@ Cancelled = Optional[Callable[[], bool]]
 # --------------------------------------------------------------------------- logging / UI
 
 
+def _encodable(text: str) -> str:
+    """``text`` as Binary Ninja can take it: it encodes every string as strict UTF-8, so a lone surrogate (an
+    undecodable file name quoted in an error message) becomes ``?`` instead of raising."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+    return text
+
+
 def log(level: str, message: str) -> None:
     writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
-    writer(message, LOGGER_NAME)
+    writer(_encodable(message), LOGGER_NAME)
 
 
 def ui_enabled() -> bool:
@@ -57,7 +67,7 @@ def show_message(title: str, text: str, *, error: bool = False, warning: bool = 
         icon = bn.MessageBoxIcon.WarningIcon
     else:
         icon = bn.MessageBoxIcon.InformationIcon
-    bn.show_message_box(title, text, bn.MessageBoxButtonSet.OKButtonSet, icon)
+    bn.show_message_box(_encodable(title), _encodable(text), bn.MessageBoxButtonSet.OKButtonSet, icon)
 
 
 def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
@@ -414,10 +424,13 @@ def stored_names(bv) -> AbstractSet[bytes]:
         return frozenset()
 
 
-def _store_names(bv, imported: AbstractSet[bytes], added: List[bytes], removed: Set[bytes]) -> None:
+def _store_names(bv, imported: AbstractSet[bytes], added: List[bytes], removed: Set[bytes],
+                 progress: Progress = None) -> None:
     """Record the names this run applied, so that a later import may replace them (failures are only logged)."""
     if not added and not removed:
         return
+    if progress is not None:
+        progress("Recording applied names")
     try:
         bv.store_metadata(NAMES_KEY, encode_names(imported, added, removed))
     except Exception as exc:
@@ -476,14 +489,14 @@ def apply_plan(bv, analysis: Analysis, layout: ViewLayout, options: PlanOptions 
             except AnalysisCancelled:
                 summary.cancelled = True
                 raise
-            _store_names(bv, imported, added, removed)
+            _store_names(bv, imported, added, removed, progress)
     except AnalysisCancelled:
         summary.reverted = state.reverted
         log("warn", "cancelled while applying; every change of this run was undone" if summary.reverted else
             "cancelled while applying; the changes made so far are kept (use Undo to revert them)")
         summary.applied = not summary.reverted
         if summary.applied:
-            _store_names(bv, imported, added, removed)
+            _store_names(bv, imported, added, removed, progress)
         return summary
     summary.applied = True
     summary.demangled = writer.demangler.count

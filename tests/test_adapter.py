@@ -48,6 +48,24 @@ def test_logging_and_ui_helpers(monkeypatch):
     assert bn.REPORTS[0][0] is view and bn.REPORTS[1][0] is None
 
 
+def test_texts_binary_ninja_cannot_encode_are_made_encodable(monkeypatch):
+    """Binary Ninja encodes every string as strict UTF-8 (cstr): a lone surrogate, such as an undecodable file name
+    quoted in an error message, is replaced instead of raising UnicodeEncodeError."""
+    for name in ("log_error", "show_message_box"):
+        def strict(*args, _real=getattr(bn, name)):
+            for value in args:
+                if isinstance(value, str):
+                    value.encode("utf-8")
+            return _real(*args)
+        monkeypatch.setattr(bn, name, strict)
+    adapter.log("error", "Could not open Steuerger\udce4t.map")
+    adapter.show_message("T\udce4", "Steuerger\udce4t.map", error=True)
+    assert bn.LOG[-1] == ("error", "Could not open Steuerger?t.map", adapter.LOGGER_NAME)
+    assert bn.MESSAGES[-1][:2] == ("T?", "Steuerger?t.map")
+    adapter.log("error", "plain ä text")
+    assert bn.LOG[-1][1] == "plain ä text"
+
+
 def test_layout_of_a_pe_view():
     layout = adapter.layout_from_view(V.pe_x64(V.PE_REBASED))
     assert layout.image_base == V.PE_REBASED and layout.address_size == 8 and not layout.thumb_capable

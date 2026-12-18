@@ -194,6 +194,35 @@ def test_name_digests_are_capped(monkeypatch):
     assert len(decode_names(b"".join(old))) == 4
 
 
+def test_name_digests_round_trip_at_scale_without_sorting(monkeypatch):
+    """200,000 kept and 50,000 new digests pack in chunks and in no particular order: nothing sorts the whole set."""
+
+    def no_sorting(*_args, **_kwargs):
+        raise AssertionError("encode_names sorts the digests")
+
+    monkeypatch.setattr(report_module, "sorted", no_sorting, raising=False)
+    kept = frozenset(name_digest(address, "kept") for address in range(200_000))
+    new = [name_digest(address, "new") for address in range(50_000)]
+    gone = set(list(kept)[:1000])
+    packed = encode_names(kept, new, gone)
+    assert len(packed) == 8 * (200_000 - 1000 + 50_000)
+    assert decode_names(packed) == (kept - gone) | set(new)
+    assert set(decode_names(packed[:8 * 50_000])) == set(new)  # the new digests come first
+    monkeypatch.setattr(report_module, "_PACK_CHUNK", 7)  # chunk edges: 7 does not divide the count
+    assert decode_names(encode_names(kept, new[:10], gone)) == (kept - gone) | set(new[:10])
+    assert encode_names(frozenset(), ()) == b""
+
+
+def test_name_digest_cap_keeps_new_digests_first(monkeypatch):
+    monkeypatch.setattr(report_module, "MAX_NAME_DIGESTS", 5)
+    old = frozenset(name_digest(address, "old") for address in range(100))
+    new = [name_digest(address, "new") for address in range(3)]
+    packed = encode_names(old, new + [b"bad", 5])
+    assert len(packed) == 40 and set(decode_names(packed[:24])) == set(new) and decode_names(packed[24:]) <= old
+    more = [name_digest(address, "more") for address in range(9)]
+    assert decode_names(encode_names(old, more)) <= set(more) and len(encode_names(old, more)) == 40
+
+
 def test_report_context_is_frozen():
     with pytest.raises(dataclasses.FrozenInstanceError):
         context().title = "x"

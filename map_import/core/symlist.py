@@ -6,12 +6,17 @@ another shape are counted as skipped):
 * ``ADDR NAME``: n64sym's default output and other address/name lists.
 * ``ADDR LETTER NAME`` and ``ADDR SIZE LETTER NAME``: ``nm``, ``nm -S``,
   ``System.map`` and ``/proc/kallsyms`` (a trailing ``[module]`` is kept as
-  the origin).  ``T``/``t`` are functions; ``D d B b R r G g S s V v C c u``
-  data; ``W w i ?`` unknown; ``A a U N n - p`` are skipped (``A``/``a``
-  counted as constants).  Lowercase letters are local, ``W w V v`` weak.
+  the origin).  GNU ``nm -S`` prints no size for a symbol of size zero, so
+  the ``nm -S`` shape also reads lines without the size column.
+  ``T``/``t`` are functions; ``D d B b R r G g S s V v C c u`` data;
+  ``W w i ?`` unknown; ``A a U N n - p`` are skipped (``A``/``a`` counted as
+  constants).  Lowercase letters are local except ``u`` (unique global),
+  ``i`` (an ELF ifunc, whatever its binding) and ``c`` (common, always
+  global), which are global; ``W w V v`` are weak.
   In these shapes and ``ADDR NAME`` the name is the rest of the line, so
   demangled names with spaces (``nm -C``: ``ns::K::f(int) const``,
-  ``vtable for K``) are read whole; a name with spaces must look demangled.
+  ``vtable for K``, ``f(int) [clone .cold]``) are read whole; a name with
+  spaces must look demangled.
 * ``NAME ADDR [f|l]``: Ghidra's ImportSymbolsScript (``SPACE:`` and
   ``REGION:`` address prefixes are stripped; no flag means a label).
 * ``ADDR,TYPE,NAME[,description]``: Project64 ``.sym`` files (``code``,
@@ -21,6 +26,7 @@ another shape are counted as skipped):
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from itertools import chain, compress, islice, repeat
 from operator import and_, itemgetter, not_
@@ -47,6 +53,13 @@ _NM_UNKNOWN = "Wwi?"
 _NM_SKIP = "UNn-p"
 _NM_CONSTANT = "Aa"
 _NM_LETTERS = _NM_FUNCTION + _NM_DATA + _NM_UNKNOWN + _NM_SKIP + _NM_CONSTANT
+#: Lowercase letters that do not mean local: ``u`` (unique global), ``i`` (an ELF ifunc, whatever its binding) and
+#: ``c`` (a small common symbol, always global); binutils picks them before it upper-cases global letters.
+_NM_NOT_LOCAL = "uic"
+#: Start of a `` [clone .constprop.0]`` suffix that ``nm -C`` prints after GCC clones of demangled functions.
+_CLONE = " [clone "
+#: A kallsyms ``[module]`` name (no whitespace; ``[clone .cold]`` is part of a demangled name instead).
+_MODULE = re.compile(r"[A-Za-z0-9_.-]+")
 _NUMBER = itemgetter(0)
 _TEXT = itemgetter(1)
 _P64_TYPES = MappingProxyType({
@@ -79,7 +92,7 @@ def _nm_letter(letter: str) -> Tuple[str, str, str]:
         kind = UNKNOWN
     if letter in "WwVv":
         binding = WEAK
-    elif letter.islower() and letter != "u":
+    elif letter.islower() and letter not in _NM_NOT_LOCAL:
         binding = LOCAL
     else:
         binding = GLOBAL
@@ -103,21 +116,36 @@ _DEMANGLED_PREFIXES = ("vtable for ", "VTT for ", "construction vtable for ", "t
 
 def _demangled_with_spaces(name: str) -> bool:
     """Whether a name with spaces is demangled C++: it has ``::``, ends in an argument list (and qualifiers), or
-    starts with an ``nm -C`` phrase such as ``vtable for``."""
+    starts with an ``nm -C`` phrase such as ``vtable for``; GCC clone suffixes (``f(int) [clone .cold]``) are
+    looked past."""
+    name = _without_clone_suffixes(name)
     return "::" in name or name.startswith(_DEMANGLED_PREFIXES) or split_signature(name)[0] != name
+
+
+def _without_clone_suffixes(name: str) -> str:
+    """``name`` without its trailing `` [clone .xxx]`` suffixes (any number; one backward scan, linear time)."""
+    end = len(name)
+    while end and name[end - 1] == "]":
+        start = name.rfind(_CLONE, 0, end)
+        if start < 0 or name.find("]", start, end - 1) >= 0 or end - 1 == start + len(_CLONE):
+            break
+        end = start
+    return name[:end]
 
 
 def _name_and_module(rest: str) -> Optional[Tuple[str, str]]:
     """The name and the kallsyms ``[module]`` (or "") in what follows the fixed fields, or ``None``.
 
-    A name with spaces is accepted only when it looks like demangled C++
+    A trailing ``[...]`` is a module only when it holds one module-like word
+    (``[ext4]``); ``[clone .constprop.0]`` stays part of a demangled name.  A
+    name with spaces is accepted only when it looks like demangled C++
     (:func:`_demangled_with_spaces`), so that prose is not read as a list.
     """
     name = rest.strip()
     module = ""
     if name.endswith("]"):
         head, _sep, last = name.rpartition("[")
-        if head and head[-1:].isspace() and "]" not in last[:-1]:
+        if head and head[-1:].isspace() and _MODULE.fullmatch(last, 0, len(last) - 1):
             name, module = head.rstrip(), last[:-1]
     if not name:
         return None
@@ -140,14 +168,16 @@ def _csv(text: str) -> Optional[Entry]:
 
 
 def _nm_size(text: str) -> Optional[Entry]:
+    """An ``nm -S`` line: ``ADDR SIZE LETTER NAME``, or ``ADDR LETTER NAME`` (GNU ``nm -S`` prints no size column
+    for a symbol of size zero, so both forms mix in one list)."""
     tokens = text.split(None, 3)
     if len(tokens) != 4 or len(tokens[2]) != 1 or tokens[2] not in _NM_LETTERS:
-        return None
+        return _nm(text)
     address = _address(tokens[0])
     size = _address(tokens[1])
     named = _name_and_module(tokens[3])
     if address is None or size is None or named is None:
-        return None
+        return _nm(text)
     return _nm_entry(address, size or None, tokens[2], named[0], named[1])
 
 
@@ -213,7 +243,11 @@ def entry_mask(bodies: Iterable[str]) -> Iterator[bool]:
 
 
 def vote(texts: Iterable[str]) -> Optional[str]:
-    """The shape most entry lines of ``texts`` fit (ties: the order of :data:`SHAPES`), or ``None``."""
+    """The shape most entry lines of ``texts`` fit (ties: the order of :data:`SHAPES`), or ``None``.
+
+    Every ``nm`` line also reads as ``nm-size`` (whose size column may be
+    missing), so ``nm-size`` stands only when some line has the size column.
+    """
     counts = dict.fromkeys(SHAPES, 0)
     readers = tuple(_READERS.items())
     seen = 0
@@ -227,6 +261,8 @@ def vote(texts: Iterable[str]) -> Optional[str]:
                 counts[shape] += 1
         if seen >= VOTE_LINES:
             break
+    if counts["nm-size"] == counts["nm"]:
+        counts["nm-size"] = 0  # no line has a size column: a plain nm list
     best = max(SHAPES, key=lambda shape: (counts[shape], -SHAPES.index(shape)))
     return best if counts[best] else None
 

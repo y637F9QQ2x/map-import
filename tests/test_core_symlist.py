@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import pytest
 
+from map_import.core.detect import detect
 from map_import.core.model import DATA, FUNCTION, GLOBAL, LABEL, LOCAL, UNKNOWN, WEAK
 from map_import.core.symlist import SHAPES, VOTE_LINES, entry_mask, match_shape, vote
-from map_import.core.text import Limits
+from map_import.core.text import Limits, head_lines
 
-from mapfixtures import list_address_name, list_ghidra, list_nm, list_project64, parse, rows, text
+from mapfixtures import (NM_MIXED, list_address_name, list_ghidra, list_nm, list_nm_mixed, list_project64, parse,
+                         rows, text)
 
 
 @pytest.mark.parametrize("prefix", ["", "0x"])
@@ -62,7 +64,8 @@ def test_project64_sym():
     ("T", FUNCTION, GLOBAL), ("t", FUNCTION, LOCAL), ("D", DATA, GLOBAL), ("d", DATA, LOCAL), ("B", DATA, GLOBAL),
     ("b", DATA, LOCAL), ("R", DATA, GLOBAL), ("r", DATA, LOCAL), ("G", DATA, GLOBAL), ("g", DATA, LOCAL),
     ("S", DATA, GLOBAL), ("s", DATA, LOCAL), ("V", DATA, WEAK), ("v", DATA, WEAK), ("C", DATA, GLOBAL),
-    ("c", DATA, LOCAL), ("u", DATA, GLOBAL), ("W", UNKNOWN, WEAK), ("w", UNKNOWN, WEAK), ("i", UNKNOWN, LOCAL),
+    # binutils decides c (small common, always global) and i (ifunc, any binding) before it upper-cases globals.
+    ("c", DATA, GLOBAL), ("u", DATA, GLOBAL), ("W", UNKNOWN, WEAK), ("w", UNKNOWN, WEAK), ("i", UNKNOWN, GLOBAL),
     ("?", UNKNOWN, GLOBAL),
 ])
 def test_nm_letters(letter, kind, binding):
@@ -185,6 +188,78 @@ def test_batches_count_every_kind_of_line():
     assert [s.name for s in parsed.symbols] == [f"s{index}" for index in range(0, 1000, 6)]
     assert [s.line for s in parsed.symbols] == list(range(1, 1001, 6))
     assert parsed.stats.lines == 1000 and parsed.stats.long_lines == 166 and parsed.stats.skipped == 166
+
+
+MIXED_KINDS = {"B": (DATA, GLOBAL), "b": (DATA, LOCAL), "D": (DATA, GLOBAL), "R": (DATA, GLOBAL),
+               "T": (FUNCTION, GLOBAL), "t": (FUNCTION, LOCAL), "V": (DATA, WEAK)}
+
+
+@pytest.mark.parametrize("table", [
+    NM_MIXED,  # more lines with a size than without
+    NM_MIXED[:2] + tuple(row for row in NM_MIXED if row[1] is None) * 3,  # most lines without one (the old vote: nm)
+    tuple(row for row in NM_MIXED if row[1] is not None) * 3 + ((0x1000, None, "T", "_init"),),  # a single one
+])
+def test_gnu_nm_s_lists_mix_lines_with_and_without_a_size(table):
+    """GNU ``nm -S`` prints no size column for a symbol of size zero: both kinds of line are read, whichever wins."""
+    data = list_nm_mixed(table)
+    assert vote(data.decode("ascii").splitlines()) == "nm-size"
+    parsed = parse(data, "list")
+    expected = [(name, address, size, *MIXED_KINDS[letter]) for address, size, letter, name in table]
+    assert [(s.name, s.address, s.size, s.kind, s.binding) for s in parsed.symbols] == expected
+    assert parsed.stats.skipped == 0
+    head = head_lines(data, "utf-8")
+    assert detect(head).evidence == (f"{len(table)} of {len(table)} lines read as 'nm-size'",)
+
+
+def test_lists_without_a_size_column_still_vote_nm():
+    """Every nm line also reads as nm -S (without its size): nm -S wins only when some line has the size column."""
+    plain = [line for line in list_nm().decode("ascii").splitlines()[1:] if not line.startswith(" ")]
+    assert vote(plain) == "nm"
+    assert vote(plain + ["0000000000001500 0000000000000010 T sized"]) == "nm-size"
+    assert match_shape("nm-size", "0000000000001500 T unsized")[:4] == ("unsized", 0x1500, FUNCTION, None)
+
+
+@pytest.mark.parametrize("shape, line, name", [
+    ("nm", "00000000000011a0 t sq(int, int) [clone .constprop.0]", "sq(int, int) [clone .constprop.0]"),
+    ("nm", "0000000000001200 t ns::work(int) [clone .cold]", "ns::work(int) [clone .cold]"),
+    ("nm", "0000000000001300 t f(int) [clone .isra.0] [clone .cold]", "f(int) [clone .isra.0] [clone .cold]"),
+    ("nm-size", "00000000000011a0 0000000000000020 t sq(int, int) [clone .constprop.0]",
+     "sq(int, int) [clone .constprop.0]"),
+    ("nm-size", "0000000000001300 t f(int) [clone .isra.0] [clone .cold]", "f(int) [clone .isra.0] [clone .cold]"),
+    ("address-name", "11a0 sq(int, int) [clone .constprop.0]", "sq(int, int) [clone .constprop.0]"),
+])
+def test_gcc_clone_suffixes_stay_part_of_the_name(shape, line, name):
+    """``[clone .cold]`` after a demangled name is not a kallsyms module: the clone keeps its own, distinct name."""
+    entry = match_shape(shape, line)
+    assert entry is not None and entry[0] == name and entry[6] == ""
+
+
+def test_kallsyms_modules_after_clone_suffixes():
+    entry = match_shape("nm", "ffffffff81000000 t do_one(int) [clone .cold]\t[ext4]")
+    assert (entry[0], entry[6]) == ("do_one(int) [clone .cold]", "ext4")
+    assert match_shape("nm", "ffffffff81000000 t helper [nvidia_drm]")[6] == "nvidia_drm"
+    assert match_shape("nm", "ffffffff81000000 t helper [snd-hda.core]")[6] == "snd-hda.core"
+    for line in ("1000 T foo [clone .cold]", "1000 T f(int) [clone ]", "1000 T f(int) [clone .a]x]",
+                 "1000 T two words [mod ule]"):
+        assert match_shape("nm", line) is None, line
+
+
+def test_many_stacked_clone_suffixes_are_read_in_one_pass():
+    """A crafted name of thousands of clone suffixes (60,000 characters) is still read whole."""
+    name = "f(int)" + " [clone .a]" * 5400
+    assert match_shape("nm", f"1000 t {name}")[0] == name
+    assert match_shape("nm", f"1000 t {name}x") is None  # not demangled once the suffixes do not end the line
+    assert parse(text([f"1000 t {name}"] * 4), "list").stats.skipped == 0
+
+
+def test_gnu_ifunc_and_small_common_symbols_are_global():
+    """``nm -D`` of a C library lists ifunc exports with ``i``; ``c`` is a small common symbol, never local."""
+    parsed = parse(text(["00000000000a2b60 i __memcmpeq@@GLIBC_2.35", "0000000000119460 i __memcpy_chk@@GLIBC_2.16",
+                         "0000000000004020 c small_common", "0000000000001000 t local_fn"]), "list")
+    assert [(s.name, s.binding) for s in parsed.symbols] == [
+        ("__memcmpeq@@GLIBC_2.35", GLOBAL), ("__memcpy_chk@@GLIBC_2.16", GLOBAL), ("small_common", GLOBAL),
+        ("local_fn", LOCAL)]
+    assert parsed.stats.locals == 1
 
 
 def test_nothing_fits():

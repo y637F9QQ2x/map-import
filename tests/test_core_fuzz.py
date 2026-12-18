@@ -1,4 +1,8 @@
-"""Seeded mutation fuzzing: hostile input only ever raises the core's own errors, within bounded time.
+"""Seeded mutation fuzzing: hostile input only ever raises the core's own errors.
+
+CPU time depends on the machine, so the per-case and per-module CPU budgets
+are asserted only with ``MAP_IMPORT_PERF=1``; by default every case still
+runs and is checked functionally.
 
 Every case runs the whole pipeline (``importer.analyze``) on a fixed layout
 and, when it succeeds, renders both reports.  Two passes per reader: one
@@ -41,8 +45,8 @@ import mapfixtures as F
 ITERATIONS = 2000
 MODULE_BUDGET = 120.0
 CASE_BUDGET = 1.0
-#: CPU-time budgets are machine-dependent, so they are asserted only with MAP_IMPORT_PERF set.
-PERF = bool(os.environ.get("MAP_IMPORT_PERF"))
+#: CPU-time budgets are machine-dependent, so they are asserted only with MAP_IMPORT_PERF=1 (as the README says).
+PERF = os.environ.get("MAP_IMPORT_PERF") == "1"
 SEEDS = {
     "msvc": F.msvc_map(), "gnu-ld": F.gnu_ld_map(), "lld": F.lld_map(), "armlink": F.armlink_map(),
     "iar": F.iar_map(), "ti": F.ti_map(), "splat": F.splat_symbols(), "dtk": F.dtk_symbols(),
@@ -256,6 +260,35 @@ def test_every_list_layout_receives_2000_mutated_inputs(shape, parsers_reached, 
     votes = sum(chosen.values())  # a cap (tiny limits) may stop a reader before it votes
     assert parsers_reached["list"] >= ITERATIONS and votes * 10 >= parsers_reached["list"] * 9, (votes, chosen)
     assert chosen[shape] * 4 >= votes * 3, chosen  # the layout vote holds for most mutations
+
+
+#: GNU ``nm -S -C`` output (no size column for zero-size symbols, clone suffixes, demangled names with spaces) and a
+#: list where most lines have no size column.
+MIXED_NM_SEEDS = {
+    "sized-majority": F.list_nm_mixed(),
+    "unsized-majority": F.list_nm_mixed(F.NM_MIXED[:2] + tuple(row for row in F.NM_MIXED if row[1] is None) * 3),
+}
+
+
+@pytest.mark.parametrize("seed", sorted(MIXED_NM_SEEDS))
+def test_mixed_nm_size_lists_receive_2000_mutated_inputs(seed, parsers_reached, monkeypatch):
+    """Mutated ``nm -S`` lists that mix lines with and without the size column: the vote keeps choosing nm -S."""
+    chosen: Counter = Counter()
+    real_vote = symlist.vote
+
+    def counting_vote(texts):
+        result = real_vote(texts)
+        chosen[result] += 1
+        return result
+
+    monkeypatch.setattr(symlist, "vote", counting_vote)
+    data = MIXED_NM_SEEDS[seed]
+    assert symlist.vote(symlist_lines(data)) == "nm-size"
+    chosen.clear()
+    forced_run("list", data, random.Random(f"map-import:list:mixed:{seed}"), parsers_reached)
+    votes = sum(chosen.values())
+    assert parsers_reached["list"] >= ITERATIONS and votes * 10 >= parsers_reached["list"] * 9, (votes, chosen)
+    assert chosen["nm-size"] * 4 >= votes * 3, chosen
 
 
 def symlist_lines(data: bytes) -> list:

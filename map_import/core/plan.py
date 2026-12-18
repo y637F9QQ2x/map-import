@@ -14,11 +14,12 @@ applied (and nobody changed since) are replaced by the new map's names.
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass, field, replace
-from itertools import groupby, islice
-from operator import itemgetter
+from itertools import chain, groupby, islice
+from operator import itemgetter, le
 from types import MappingProxyType
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from .errors import AnalysisCancelled
 from .model import (DATA, DATA_TYPES, FUNCTION, GLOBAL, LABEL, LOCAL, SCALAR_TYPES, SECTION_CODE, SECTION_DATA,
@@ -35,6 +36,10 @@ MAX_KEPT_ROWS = 200
 #: Longest text of a "Map Name Kept" tag.
 MAX_TAG_TEXT = 1024
 _POLL = 1024
+#: Most entries one C-level sort or comparison pass of :func:`build_plan` covers.
+_SORT_CHUNK = 65536
+#: The address of a placed symbol, the rank key of a ``(key, name)`` pair.
+_ADDRESS = _FIRST = itemgetter(0)
 _KIND_RANK = MappingProxyType({FUNCTION: 0, DATA: 1, LABEL: 2, UNKNOWN: 3})
 _BINDING_RANK = MappingProxyType({GLOBAL: 0, WEAK: 1, LOCAL: 2})
 OUTCOMES = ("name", "rename-auto", "rename-import", "unchanged", "kept-user", "kept-auto", "kept-import")
@@ -167,7 +172,9 @@ def build_plan(resolved: Iterable[ResolvedSymbol], layout: ViewLayout, options: 
     """One :class:`PlannedSymbol` per address inside the view, sorted by address.
 
     ``should_cancel`` is asked before every 1024 symbols, then every 1024
-    addresses.  The per-symbol loops live in short helpers (:func:`_place`,
+    addresses (and in between while more than 65,536 symbols are put in
+    address order, or more than 1024 symbols at one address are ranked).
+    The per-symbol loops live in short helpers (:func:`_place`,
     :func:`_pick`), which keeps them cheap under line tracing as well.
     """
     def poll() -> None:
@@ -177,6 +184,7 @@ def build_plan(resolved: Iterable[ResolvedSymbol], layout: ViewLayout, options: 
     counts = _Counts()
     inside = _place(resolved, layout, options.include_local, poll, counts)
     items = _pick(inside, layout, limits, poll, counts)
+    _drop(inside, poll)
     return Plan(tuple(items), counts.outside, unresolved, counts.aliases_total, counts.conflicts, counts.downgraded,
                 counts.dropped, tuple(counts.outside_examples), tuple(counts.alias_examples),
                 tuple(counts.overlay_examples))
@@ -204,8 +212,55 @@ def _place(resolved: Iterable[ResolvedSymbol], layout: ViewLayout, include_local
                 _outside(item, counts)
                 continue
             inside.append((address, item, region))
-    inside.sort(key=itemgetter(0))
-    return inside
+    return _by_address(inside, poll)
+
+
+def _by_address(inside: List[_Placed], poll: Callable[[], None]) -> List[_Placed]:
+    """``inside`` ordered by address, equal addresses in file order (a stable sort).
+
+    No single C-level call spans more than :data:`_SORT_CHUNK` entries, and
+    ``poll`` is called between them: an input that is already in address
+    order (the usual map) is only checked; a larger unordered one is sorted
+    in chunks that :func:`heapq.merge` (stable across the chunks in input
+    order) joins.
+    """
+    if _ordered(inside, poll):
+        return inside
+    if len(inside) <= _SORT_CHUNK:
+        inside.sort(key=_ADDRESS)
+        return inside
+    chunks = []
+    for start in range(0, len(inside), _SORT_CHUNK):
+        poll()
+        chunk = inside[start:start + _SORT_CHUNK]
+        chunk.sort(key=_ADDRESS)
+        chunks.append(chunk)
+    merged: List[_Placed] = []
+    for index, entry in enumerate(heapq.merge(*chunks, key=_ADDRESS)):
+        if index % _POLL == 0:
+            poll()
+        merged.append(entry)
+    return merged
+
+
+def _drop(inside: List[_Placed], poll: Callable[[], None]) -> None:
+    """Empty ``inside`` :data:`_SORT_CHUNK` entries at a time, ``poll`` called in between, so that freeing millions
+    of placed entries (scattered in memory once sorted) is not one uninterrupted C-level call."""
+    while len(inside) > _SORT_CHUNK:
+        poll()
+        del inside[-_SORT_CHUNK:]
+    inside.clear()
+
+
+def _ordered(inside: List[_Placed], poll: Callable[[], None]) -> bool:
+    """Whether ``inside`` is already in address order (checked :data:`_SORT_CHUNK` entries at a time)."""
+    for start in range(0, len(inside), _SORT_CHUNK):
+        if start:
+            poll()
+        keys = list(map(_ADDRESS, inside[start:start + _SORT_CHUNK + 1]))
+        if not all(map(le, keys, islice(keys, 1, None))):
+            return False
+    return True
 
 
 def _outside(item: ResolvedSymbol, counts: _Counts) -> None:
@@ -216,31 +271,46 @@ def _outside(item: ResolvedSymbol, counts: _Counts) -> None:
 
 def _pick(inside: List[_Placed], layout: ViewLayout, limits: Limits, poll: Callable[[], None],
           counts: _Counts) -> List[PlannedSymbol]:
-    """One planned symbol per address of ``inside`` (sorted by address); ``poll`` is called every 1024 addresses."""
+    """One planned symbol per address of ``inside`` (sorted by address); ``poll`` is called every 1024 addresses,
+    and every 1024 symbols at one address while they are gathered."""
     items: List[PlannedSymbol] = []
-    for index, (address, placed) in enumerate(groupby(inside, key=itemgetter(0))):
+    for index, (address, placed) in enumerate(groupby(inside, key=_ADDRESS)):
         if index % _POLL == 0:
             poll()
-        group = list(placed)
-        if len(group) == 1:  # the common case: one symbol at this address
-            picked: Optional[Tuple[MapSymbol, List[str]]] = (group[0][1].symbol, [])
+        first = next(placed)
+        second = next(placed, None)
+        if second is None:  # the common case: one symbol at this address
+            picked: Optional[Tuple[MapSymbol, List[str]]] = (first[1].symbol, [])
         else:
-            picked = _primary([entry[1] for entry in group], address, counts)
+            group = [first[1], second[1]]
+            for count, entry in enumerate(placed, 2):
+                if count % _POLL == 0:
+                    poll()
+                group.append(entry[1])
+            picked = _primary(group, address, counts, poll)
         if picked is not None:
-            items.append(_planned(picked[0], picked[1], address, group[0][2], layout, limits, counts))
+            items.append(_planned(picked[0], picked[1], address, first[2], layout, limits, counts))
     return items
 
 
-def _primary(group: List[ResolvedSymbol], address: int, counts: _Counts) -> Optional[Tuple[MapSymbol, List[str]]]:
-    """The primary symbol of several at one address and the other names (its aliases).
+def _no_poll() -> None:
+    """The ``poll`` of a caller that does not cancel."""
+
+
+def _primary(group: List[ResolvedSymbol], address: int, counts: _Counts,
+             poll: Callable[[], None] = _no_poll) -> Optional[Tuple[MapSymbol, List[str]]]:
+    """The primary symbol of several at one address and the other names (its aliases, at most
+    :data:`MAX_ALIASES` of them for a group of more than 1024 symbols).
 
     ``None`` when they belong to different overlays (counted as a conflict).
+    A group of more than 1024 symbols is ranked without sorting it, and
+    ``poll`` is called every 1024 symbols (:func:`_primary_of_many`).
     """
+    if len(group) > _POLL:
+        return _primary_of_many(group, address, counts, poll)
     overlays = {item.symbol.overlay for item in group if item.symbol.overlay is not None}
     if len(overlays) > 1:
-        counts.conflicts += 1
-        if len(counts.overlay_examples) < MAX_EXAMPLES:
-            counts.overlay_examples.append((address, tuple(sorted(item.symbol.name for item in group))[:MAX_ALIASES]))
+        _conflict(address, heapq.nsmallest(MAX_ALIASES, (item.symbol.name for item in group)), counts)
         return None
     group.sort(key=_priority)
     primary = group[0].symbol
@@ -250,10 +320,71 @@ def _primary(group: List[ResolvedSymbol], address: int, counts: _Counts) -> Opti
         if item.symbol.name not in seen:
             seen.add(item.symbol.name)
             names.append(item.symbol.name)
-    counts.aliases_total += len(names)
+    return _aliases(primary, names, len(names), address, counts)
+
+
+def _conflict(address: int, names: List[str], counts: _Counts) -> None:
+    """Count symbols of different overlays at ``address`` (``names``: the first of their names) as a conflict."""
+    counts.conflicts += 1
+    if len(counts.overlay_examples) < MAX_EXAMPLES:
+        counts.overlay_examples.append((address, tuple(names)))
+
+
+def _aliases(primary: MapSymbol, names: List[str], total: int, address: int,
+             counts: _Counts) -> Tuple[MapSymbol, List[str]]:
+    """``primary`` and its alias ``names`` (``total`` of them in all), counted."""
+    counts.aliases_total += total
     if names and len(counts.alias_examples) < MAX_EXAMPLES:
         counts.alias_examples.append((address, primary.name, tuple(names[:MAX_ALIASES])))
     return primary, names
+
+
+def _slices(group: List[ResolvedSymbol], poll: Callable[[], None]) -> Iterator[List[ResolvedSymbol]]:
+    """``group`` :data:`_POLL` symbols at a time, ``poll`` called before each slice."""
+    for start in range(0, len(group), _POLL):
+        poll()
+        yield group[start:start + _POLL]
+
+
+def _primary_of_many(group: List[ResolvedSymbol], address: int, counts: _Counts,
+                     poll: Callable[[], None]) -> Optional[Tuple[MapSymbol, List[str]]]:
+    """What :func:`_primary` gives for a large group, without sorting it: the overlay conflict (with the first
+    :data:`MAX_ALIASES` names), or the primary symbol, the first :data:`MAX_ALIASES` other names in priority
+    order and the number of other names.
+
+    Each name's place is that of its best entry (priority, then file order).
+    Every pass goes :data:`_POLL` symbols at a time and calls ``poll`` in
+    between, so no single call runs over the whole group.
+    """
+    overlays: Set[str] = set()
+    for chunk in _slices(group, poll):
+        overlays.update(item.symbol.overlay for item in chunk if item.symbol.overlay is not None)
+        if len(overlays) > 1:
+            first: List[str] = []
+            for part in _slices(group, poll):
+                first = heapq.nsmallest(MAX_ALIASES, chain(first, (item.symbol.name for item in part)))
+            _conflict(address, first, counts)
+            return None
+    best: Dict[str, Tuple[Any, ...]] = {}
+    first_key: Tuple[Any, ...] = (_priority(group[0]), 0)
+    primary = group[0].symbol
+    for index, item in enumerate(group):
+        if index % _POLL == 0:
+            poll()
+        key = (_priority(item), index)
+        name = item.symbol.name
+        known = best.get(name)
+        if known is None or key < known:
+            best[name] = key
+        if key < first_key:
+            first_key, primary = key, item.symbol
+    ranked: List[Tuple[Tuple[Any, ...], str]] = []
+    entries = iter(best.items())
+    for block in iter(lambda: list(islice(entries, _POLL)), []):
+        poll()
+        others = ((key, name) for name, key in block if name != primary.name)
+        ranked = heapq.nsmallest(MAX_ALIASES, chain(ranked, others), key=_FIRST)
+    return _aliases(primary, [name for _key, name in ranked], len(best) - 1, address, counts)
 
 
 def _planned(primary: MapSymbol, names: List[str], address: int, region: Region, layout: ViewLayout, limits: Limits,

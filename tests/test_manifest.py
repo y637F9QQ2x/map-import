@@ -103,7 +103,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     from map_import import __version__
 
     assert __version__ == version
@@ -197,6 +197,19 @@ def test_readme_documents_commands_settings_and_test_variables(readme):
     for heading in ("## Installation", "## Usage", "## Settings", "## Limitations", "## Prior art", "## Development",
                     "## License"):
         assert f"\n{heading}\n" in readme, heading
+
+
+def test_cpu_time_budgets_are_described_as_the_tests_gate_them(readme):
+    """Every CPU-time bound is opt-in (MAP_IMPORT_PERF=1), and the README says so instead of promising time bounds."""
+    text = " ".join(readme.split())
+    assert "under time and memory bounds" not in text
+    assert "asserted only with `MAP_IMPORT_PERF=1`" in text
+    assert "| `MAP_IMPORT_PERF` | `1`: also asserts the CPU-time budgets of the fuzz and scale tests" in text
+    for name in ("test_core_fuzz.py", "test_core_scale.py", "test_real_samples.py"):
+        source = (ROOT / "tests" / name).read_text(encoding="utf-8")
+        assert 'PERF = os.environ.get("MAP_IMPORT_PERF") == "1"' in source, name
+        assert "bool(os.environ" not in source, name
+        assert "within bounded time" not in source and "bounds its CPU time" not in source, name
 
 
 def test_prior_art_is_credited_humbly(manifest, readme):

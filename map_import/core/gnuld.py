@@ -32,8 +32,8 @@ from __future__ import annotations
 import re
 from typing import Iterable, List, Optional, Tuple
 
-from .model import (DATA, FUNCTION, LABEL, SECTION_CODE, SECTION_DATA, UNKNOWN, Collector, kind_from_section,
-                    looks_demangled)
+from .model import (DATA, FUNCTION, LABEL, MAX_ORIGIN, MAX_SECTION_NAME, SECTION_CODE, SECTION_DATA, UNKNOWN,
+                    Collector, kind_from_section, looks_demangled)
 from .text import parse_hex
 
 __all__ = ["TITLE", "assignment_name", "non_allocated", "own_section", "parse"]
@@ -107,14 +107,26 @@ def _symbol_kind(section: Optional[str]) -> str:
 
 
 class _Reader:
+    """The memory map's state.
+
+    The output and input section names and the input section's origin are
+    shared by every symbol below them, so they are cleaned (and the symbol
+    kind they give is worked out) once, when they are set, not once per
+    symbol; ``in_raw`` keeps the input section's name as listed for
+    :func:`own_section`.
+    """
+
     def __init__(self, collector: Collector) -> None:
         self.collector = collector
         self.mode = "map"
         self.out_name: Optional[str] = None
+        self.out_kind = UNKNOWN
         self.out_skip = False
         self.pending_out: Optional[str] = None
         self.pending_in: Optional[str] = None
         self.in_name: Optional[str] = None
+        self.in_kind = UNKNOWN
+        self.in_raw = ""
         self.in_addr = 0
         self.in_size: Optional[int] = None
         self.in_origin = ""
@@ -128,20 +140,25 @@ class _Reader:
                 self.flush()
                 self.mode = mode
                 self.out_name = None
+                self.out_kind = UNKNOWN
                 self.out_skip = False
                 self.pending_out = self.pending_in = None
                 return True
         return False
+
+    def set_output(self, name: str) -> None:
+        self.out_name = self.collector.clean(name, MAX_SECTION_NAME)
+        self.out_kind = _symbol_kind(self.out_name)
+        self.out_skip = non_allocated(name)
 
     def start_output(self, name: str, tokens: List[str], number: int) -> None:
         self.flush()
         self.in_name = None
         address = parse_hex(tokens[0]) if tokens else None
         size = parse_hex(tokens[1]) if len(tokens) > 1 else None
-        self.out_name = name
-        self.out_skip = non_allocated(name)
+        self.set_output(name)
         if address is not None and not self.out_skip:
-            self.collector.section(name, start=address, size=size, line=number)
+            self.collector.section(self.out_name, start=address, size=size, line=number)
 
     def start_input(self, name: str, tokens: List[str]) -> None:
         self.flush()
@@ -149,18 +166,22 @@ class _Reader:
         if address is None:
             self.in_name = None
             return
-        self.in_name = name
+        self.in_name = self.collector.clean(name, MAX_SECTION_NAME)
+        self.in_kind = _symbol_kind(self.in_name)
+        self.in_raw = name
         self.in_addr = address
         self.in_size = parse_hex(tokens[1]) if len(tokens) > 1 else None
-        self.in_origin = " ".join(tokens[2:])
+        self.in_origin = self.collector.clean(" ".join(tokens[2:]), MAX_ORIGIN)
         self.buffer = []
         self.multi = False
 
     # -- symbols
     def emit(self, name: str, address: int, number: int, size: Optional[int] = None) -> None:
-        section = self.in_name or self.out_name
-        self.collector.symbol(name, address, kind=_symbol_kind(section), size=size, section=section,
-                              origin=self.in_origin if self.in_name else "", line=number)
+        if self.in_name is not None:
+            self.collector.symbol(name, address, kind=self.in_kind, size=size, section=self.in_name,
+                                  origin=self.in_origin, line=number)
+        else:
+            self.collector.symbol(name, address, kind=self.out_kind, size=size, section=self.out_name, line=number)
 
     def add_symbol(self, name: str, address: int, number: int) -> None:
         if self.out_skip:
@@ -180,7 +201,7 @@ class _Reader:
         """The input section ended: its single symbol at the section start gets the size of a section of its own."""
         if self.buffer:
             name, address, number = self.buffer[0]
-            own = self.in_name is not None and own_section(self.in_name, name)
+            own = self.in_name is not None and own_section(self.in_raw, name)
             size = self.in_size if own and address == self.in_addr and self.in_size else None
             self.emit(name, address, number, size)
         self.buffer = []
@@ -227,8 +248,8 @@ class _Reader:
         self.pending_in = None
         if self.pending_out is not None:  # an output section without an address line (/DISCARD/ and the like)
             self.end_input()
-            self.out_name, self.pending_out = self.pending_out, None
-            self.out_skip = non_allocated(self.out_name)
+            name, self.pending_out = self.pending_out, None
+            self.set_output(name)
         if first.startswith("*") or "(" in first or first in _INPUT_KEYWORDS:
             return
         if len(tokens) == 1:

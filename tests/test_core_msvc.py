@@ -4,8 +4,10 @@ import pytest
 
 from map_import.core import msvc
 from map_import.core.errors import AnalysisCancelled
+from map_import.core.importer import analyze
 from map_import.core.model import DATA, FUNCTION, GLOBAL, LABEL, LOCAL, POLL_WORK, UNKNOWN, Collector, MapSection
-from map_import.core.text import Limits, iter_lines
+from map_import.core.rebase import Region, ViewLayout, ViewSection
+from map_import.core.text import Limits, iter_lines, parse_offset
 
 from mapfixtures import TABLE, msvc_map, parse, rows, symbol_exporter_map, text
 
@@ -128,6 +130,25 @@ def test_classifying_after_the_parse_polls_cancel():
     with pytest.raises(AnalysisCancelled):
         msvc.parse(iter_lines(data, "utf-8"), collector)  # the reading itself is not asked here
     assert collector.symbol_count > POLL_WORK
+
+
+def test_segment_starts_past_64_bits_stay_unknown():
+    """A contribution offset plus a public's segment base past 2**64 is no section start (as Collector.section keeps
+    it), so no address mapping is derived from it and every reported delta reads back as an offset."""
+    publics = [f" 0001:{16 * index:08x}       f{index}   {0xFFFFFFFFFFFFFF00 + 16 * index:016x} f   a.obj"
+               for index in range(20)]
+    data = text([" Start         Length     Name                   Class",
+                 " 0001:fffffffffffff000 00001000H .text CODE",
+                 "  Address         Publics by Value              Rva+Base               Lib:Object"] + publics)
+    parsed = parse(data, "msvc")
+    assert [(s.name, s.number, s.start) for s in parsed.sections] == [(".text", 1, None)]
+    layout = ViewLayout.build(0x1000, 0x5000, 0x1000, 8, False, [Region(0x1000, 0x5000, x=True)],
+                              [ViewSection(".text", 0x1000, 0x5000, "code")])
+    analysis = analyze(data, layout, forced_format="msvc")
+    assert "section-match" not in {c.strategy for c in analysis.candidates}
+    for candidate in analysis.candidates + (analysis.mapping,):
+        assert parse_offset(f"{candidate.delta:+#x}") == candidate.delta
+    assert not analysis.certain
 
 
 def test_classes_come_from_every_contribution_whatever_the_order():
