@@ -255,6 +255,68 @@ def lld_map(symbols: Sequence[Sym] = TABLE, *, width: int = 16, lma: bool = True
     return text(lines)
 
 
+#: A small Windows program (offsets from the image base) in the sections of ``layouts.pe``.
+PE_TABLE: Tuple[Sym, ...] = (
+    Sym("main", 0x1010, "function", 0x20, ".text$mn", module="main.obj"),
+    Sym("compute_something", 0x1030, "function", 0x18, ".text$mn", module="main.obj"),
+    Sym("helper_function", 0x1050, "function", 0x10, ".text$mn", module="util.obj"),
+    Sym("banner", 0x2000, "data", 0x20, ".rdata", module="main.obj"),
+    Sym("counter", 0x4000, "data", 4, ".data", module="main.obj"),
+    Sym("zeroed", 0x4010, "data", 0x100, ".bss", module="main.obj"),
+)
+
+
+def lld_link_map(symbols: Sequence[Sym] = PE_TABLE) -> bytes:
+    """An lld-link ``/lldmap`` file: the old lld layout (``Address Size Align Out In Symbol``), every row as
+    ``%08x %08x %5d`` of the relative virtual address, the size and the alignment, then the output section, the
+    ``object:(section)`` input chunk indented by 8 or the symbol indented by 16 (sizes of symbols are 0)."""
+    def row(address: int, size: int, align: int, indent: int, body: str) -> str:
+        return f"{address:08x} {size:08x} {align:5d} " + " " * indent + body
+
+    outputs = ((".text", 0x1000, 0x80), (".rdata", 0x2000, 0x40), (".data", 0x4000, 0x110))
+    lines = [" Address  Size     Align Out     In      Symbol"]
+    for out, start, size in outputs:
+        lines.append(row(start, size, 4096, 0, out))
+        members = [sym for sym in symbols if (sym.section.split("$")[0] if sym.section != ".bss" else ".data") == out]
+        for sym in sorted(members, key=lambda item: item.address):
+            lines.append(row(sym.address, sym.size, 16, 8, f"{sym.module}:({sym.section})"))
+            lines.append(row(sym.address, 0, 0, 16, sym.name))
+    lines += [row(0x5000, 0x10, 4096, 0, ".reloc"), row(0x5000, 0x10, 4, 8, "<internal>:(.reloc)")]
+    return text(lines)
+
+
+def mingw_pe_map(symbols: Sequence[Sym] = PE_TABLE, base: int = 0x140000000) -> bytes:
+    """A GNU ld map of a mingw-w64 PE image: ``__image_base__``, input sections such as ``.text$mn`` under
+    ``*(.text$*)``, and import address table entries (``.idata$5`` with ``__imp_`` symbols)."""
+    def h(value: int) -> str:
+        return f"0x{value:016x}"
+
+    lines = ["Archive member included to satisfy reference by file (symbol)", "",
+             "libkernel32.a(dkhxs00012.o)   main.o (ExitProcess)", "",
+             "Memory Configuration", "",
+             "Name             Origin             Length             Attributes",
+             f"*default*        {h(0)} {h((1 << 64) - 1)}", "",
+             "Linker script and memory map", "",
+             "LOAD crt2.o", "LOAD main.o",
+             f"                {h(base)}                __image_base__ = 0x{base:x}", ""]
+    groups = ((".text", 0x1000, 0x80, " *(.text$*)"), (".rdata", 0x2000, 0x40, " *(.rdata)"),
+              (".data", 0x4000, 0x10, " *(.data)"), (".bss", 0x4010, 0x100, " *(.bss)"))
+    for out, start, size, rule in groups:
+        lines += [f"{out:<15} {h(base + start)} {size:#10x}", rule]
+        for sym in sorted((sym for sym in symbols if sym.section.split("$")[0] == out), key=lambda item: item.address):
+            lines.append(f" {sym.section:<14} {h(base + sym.address)} {sym.size:#10x} {sym.module}")
+            lines.append(f"                {h(base + sym.address)}                {sym.name}")
+        lines.append("")
+    lines += [f".idata          {h(base + 0x3000)}       0x60", " SORT_BY_NAME(*)(.idata$2)",
+              f" .idata$2       {h(base + 0x3000)}       0x14 libkernel32.a(dkhxs00000.o)",
+              f"                {h(base + 0x3000)}                _head_libkernel32_a",
+              " SORT_BY_NAME(*)(.idata$5)",
+              f" .idata$5       {h(base + 0x3040)}        0x8 libkernel32.a(dkhxs00012.o)",
+              f"                {h(base + 0x3040)}                __imp_ExitProcess", "",
+              "OUTPUT(a.exe pei-x86-64)"]
+    return text(lines)
+
+
 # --------------------------------------------------------------------------- Arm armlink
 
 

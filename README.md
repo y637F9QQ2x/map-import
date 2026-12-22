@@ -39,13 +39,16 @@ from the `Symbol Map Import` logger.
     line), symbols with their kind from the input section, exact sizes for
     symbols in an input section named after them (`-ffunction-sections`,
     `-fdata-sections`) and for `COMMON` blocks, assignments and `PROVIDE`
-    as labels; discarded and debug sections are skipped.
+    as labels; discarded and debug sections are skipped. This includes
+    mingw-w64 maps of PE images (`.text$mn`, `.idata$5` and `__imp_` entries).
   - LLVM lld `-Map` (ELF): 32- and 64-bit column layouts with or without the
     LMA column (also the older zero-padded layout), symbol sizes from the
     size column, assignments of `.` or of a plain number as labels (lld
     prints the location counter, not the value, so assignments of other
     expressions are counted as link-time constants and skipped), Arm mapping
-    symbols (`$a`, `$t`, `$d`, `$x`) skipped.
+    symbols (`$a`, `$t`, `$d`, `$x`) skipped. The same reader takes the
+    `/lldmap` file of lld-link (relative virtual addresses, placed on a PE
+    view by matching its sections).
   - Arm armlink (Keil): local and global symbol tables, `Thumb Code` entries
     as Thumb functions at the even address, data sizes, execution regions.
   - IAR ILINK: the entry list with long names on their own line, `'` digit
@@ -151,7 +154,7 @@ RAM and import again.
 | `auto` | Detects the format from the file (the default). |
 | `msvc` | Microsoft LINK `/MAP` files. |
 | `gnu-ld` | GNU ld `-Map` files. |
-| `lld` | LLVM lld `-Map` files for ELF targets. |
+| `lld` | LLVM lld `-Map` files for ELF targets and lld-link `/lldmap` files. |
 | `armlink` | Arm Compiler armlink (Keil MDK) map files. |
 | `iar` | IAR ILINK map files. |
 | `ti` | TI linker map files. |
@@ -182,7 +185,10 @@ A second key, `map_import.names`, holds 8-byte digests of the (address,
 name) pairs imports applied, as raw bytes; it is how a later import tells
 the names it may update from names you gave. A digest only matches while
 the name it was made from is still at its address, so a name you type
-over an imported one is never replaced.
+over an imported one is never replaced. The key keeps at most 4,000,000
+digests, those of the latest import first; when older ones no longer fit, or
+the key cannot be stored, the log and the report say so, and a later import
+keeps those names as yours.
 
 The same import runs from a script or headless Binary Ninja through
 `run_import(bv, path, dry_run=False, offset=None, as_listed=False)` in the
@@ -294,7 +300,7 @@ repository are skipped unless an environment variable turns them on:
 | Variable | Effect |
 |---|---|
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stand-in and the plugin's calls with its sources (the usual install locations are tried without it). |
-| `MAP_IMPORT_TOOLCHAIN` | `1`: builds a small C program with the tool chains on `PATH` (gcc with GNU ld, clang with lld, arm-none-eabi-gcc, MSVC) and compares their maps with `nm -S`. |
+| `MAP_IMPORT_TOOLCHAIN` | `1`: builds a small C program with the tool chains on `PATH` (gcc with GNU ld, clang with lld and lld-link, arm-none-eabi-gcc, mingw-w64 gcc, MSVC) and compares their maps with `nm -S`. |
 | `MAP_IMPORT_SAMPLES` | A directory: reads every file that has a `<name>.expect.json` sidecar and checks the format and the listed symbols. |
 | `MAP_IMPORT_PERF` | `1`: also asserts the CPU-time budgets of the fuzz and scale tests, and parses and plans a synthetic GNU ld map with 2,000,000 symbols and a Microsoft map with 1,000,000 lines within time and memory bounds. |
 

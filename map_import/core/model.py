@@ -118,6 +118,8 @@ class Stats:
     constants: int = 0
     locals: int = 0
     truncated_names: int = 0
+    #: Names whose spelling changed because control, format or line-separator characters were removed.
+    cleaned_names: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,6 +277,7 @@ class Collector:
         self.constants = 0
         self.locals = 0
         self.truncated_names = 0
+        self.cleaned_names = 0
         self.warnings_dropped = 0
         self._work = 0
         self._symbols: List[MapSymbol] = []
@@ -370,6 +373,8 @@ class Collector:
             raise LimitError(f"the file lists more than {self.limits.max_symbols} symbols", line or None)
         if truncated:
             self.truncated_names += 1
+        if name is not raw_name and _characters_removed(raw_name, name, truncated):
+            self.cleaned_names += 1
         if binding == LOCAL:
             self.locals += 1
         self._symbols.append(_map_symbol(name, address, location, kind, size, section, thumb, data_type, binding,
@@ -428,9 +433,23 @@ class Collector:
         return tuple(self._sections)
 
     def finish(self) -> ParsedMap:
-        stats = Stats(self.lines, self.skipped, self.long_lines, self.constants, self.locals, self.truncated_names)
+        stats = Stats(self.lines, self.skipped, self.long_lines, self.constants, self.locals, self.truncated_names,
+                      self.cleaned_names)
         return ParsedMap(self.dialect, self.title, tuple(self._symbols), tuple(self._sections),
                          self.preferred_base, self.arm_target, stats, tuple(self._warnings), self.warnings_dropped)
+
+
+def _characters_removed(raw: str, name: str, truncated: bool) -> bool:
+    """Whether :func:`clean_name` removed characters from inside ``raw`` to give ``name`` (not only trimmed it).
+
+    An untruncated name differs from the trimmed ``raw``; a truncated one is
+    no longer its prefix (it keeps every examined character up to the cut, so
+    a removed character shows as a mismatch before it).
+    """
+    text = raw.strip()
+    if truncated:
+        return not text.startswith(name)
+    return name != text
 
 
 def _map_symbol(name: str, address: Optional[int], location: Optional[Tuple[int, int]], kind: str,

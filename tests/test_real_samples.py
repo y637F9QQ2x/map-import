@@ -2,10 +2,11 @@
 
 * ``MAP_IMPORT_TOOLCHAIN=1`` builds a small C program with every tool chain
   found on ``PATH`` (gcc with GNU ld, with and without per-symbol sections,
-  clang with lld for the host and for Thumb, arm-none-eabi-gcc, and MSVC
-  ``cl``/``link``), reads the map the linker wrote and compares every global
-  symbol of the program with ``nm -S`` (MSVC: with the program's known
-  names): address, kind, size and the Thumb flag.
+  clang with lld for the host and for Thumb, arm-none-eabi-gcc, MSVC
+  ``cl``/``link``, clang with lld-link ``/lldmap`` for Windows and the
+  mingw-w64 gcc), reads the map the linker wrote and compares every global
+  symbol of the program with ``nm -S`` (MSVC, lld-link and mingw-w64: with
+  the program's known names): address, kind, size and the Thumb flag.
 * ``MAP_IMPORT_SAMPLES=<dir>`` reads every file in ``<dir>`` that has a
   ``<name>.expect.json`` sidecar (``{"format": "gnu-ld", "symbols": 120,
   "contains": [["main", "0x401136", "function"]]}``) and checks the format,
@@ -186,6 +187,40 @@ def test_msvc(tmp_path):
         symbol = by_name.get(name) or by_name.get("_" + name)
         assert symbol is not None and symbol.kind == kind, name
         assert symbol.address is not None and symbol.address >= analysis.parsed.preferred_base
+
+
+@toolchain
+def test_clang_lld_link_lldmap(tmp_path):
+    """lld-link /lldmap lists relative virtual addresses in the old lld layout; a PE view places them by sections."""
+    clang = shutil.which("clang")
+    if clang is None or shutil.which("lld-link") is None:
+        pytest.skip("clang and lld-link are not on PATH")
+    (tmp_path / "prog.c").write_text(ARM_PROGRAM, encoding="utf-8")
+    _run([clang, "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-O1", "-nostdlib", "-ffreestanding",
+          "-Wl,/entry:entry_point", "-Wl,/subsystem:console", "-Wl,/lldmap:prog.lldmap", "-o", "prog.exe", "prog.c"],
+         tmp_path)
+    analysis = _parse(tmp_path / "prog.lldmap")
+    assert analysis.detection.dialect == "lld"
+    by_name = {s.name: s for s in analysis.parsed.symbols}
+    for name, kind in NAMES.items():
+        assert name in by_name and by_name[name].kind == kind, name
+        assert 0 < by_name[name].address < 0x10000000, (name, hex(by_name[name].address))  # an RVA
+
+
+@toolchain
+def test_mingw_w64_gcc(tmp_path):
+    """A mingw-w64 GNU ld map of a PE lists absolute addresses at the image base."""
+    gcc = shutil.which("x86_64-w64-mingw32-gcc")
+    if gcc is None:
+        pytest.skip("x86_64-w64-mingw32-gcc is not on PATH")
+    (tmp_path / "prog.c").write_text(PROGRAM, encoding="utf-8")
+    _run([gcc, "-O1", "-o", "prog.exe", "prog.c", "-Wl,-Map=prog.map"], tmp_path)
+    analysis = _parse(tmp_path / "prog.map")
+    assert analysis.detection.dialect == "gnu-ld"
+    by_name = {s.name: s for s in analysis.parsed.symbols}
+    for name, kind in NAMES.items():
+        assert name in by_name and by_name[name].kind == kind, name
+        assert by_name[name].address >= 0x400000, (name, hex(by_name[name].address))
 
 
 @pytest.mark.skipif(not SAMPLES, reason="set MAP_IMPORT_SAMPLES to a directory of maps with .expect.json sidecars")

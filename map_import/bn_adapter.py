@@ -13,7 +13,7 @@ from .core.importer import Analysis
 from .core.model import DATA, DATA_TYPES, FUNCTION, LOCAL, WEAK, demangle_candidate
 from .core.plan import WRITE_OUTCOMES, Decision, Existing, PlanOptions, PlannedSymbol, Tally, decide, kept_tag_text
 from .core.rebase import Region, ViewLayout, ViewSection
-from .core.report import METADATA_KEY, NAMES_KEY, decode_names, encode_names, merge_state, name_digest, plain
+from .core.report import METADATA_KEY, NAMES_KEY, decode_names, encode_names_counted, merge_state, name_digest, plain
 
 __all__ = [
     "LOGGER_NAME", "METADATA_KEY", "NAMES_KEY", "TAG_ICON", "TAG_TYPE", "ApplySummary", "Demangler", "apply_plan",
@@ -252,6 +252,10 @@ class ApplySummary:
     reverted: bool = False
     no_platform: bool = False
     demangled: int = 0
+    #: Applied names (of this import or earlier ones) that the record of applied names had no room left for.
+    names_untracked: int = 0
+    #: Why the record of applied names could not be stored ("" when it was stored or nothing needed storing).
+    names_store_error: str = ""
 
 
 class _UndoState:
@@ -424,17 +428,30 @@ def stored_names(bv) -> AbstractSet[bytes]:
         return frozenset()
 
 
-def _store_names(bv, imported: AbstractSet[bytes], added: List[bytes], removed: Set[bytes],
+def _store_names(bv, imported: AbstractSet[bytes], added: List[bytes], removed: Set[bytes], summary: ApplySummary,
                  progress: Progress = None) -> None:
-    """Record the names this run applied, so that a later import may replace them (failures are only logged)."""
+    """Record the names this run applied, so that a later import may replace them.
+
+    A failure, and names of earlier imports the capped record no longer
+    holds, are logged as warnings and noted in ``summary`` (a later import
+    keeps such names as user names).
+    """
     if not added and not removed:
         return
     if progress is not None:
         progress("Recording applied names")
     try:
-        bv.store_metadata(NAMES_KEY, encode_names(imported, added, removed))
+        packed, dropped = encode_names_counted(imported, added, removed)
+        bv.store_metadata(NAMES_KEY, packed)
     except Exception as exc:
-        log("debug", f"could not store the applied names: {exc}")
+        summary.names_store_error = plain(exc, 256) or type(exc).__name__
+        log("warn", f"could not store the applied names: {summary.names_store_error}; a later import keeps the "
+                    "names this import applied as user names")
+        return
+    if dropped:
+        summary.names_untracked = dropped
+        log("warn", f"at least {dropped} applied names are no longer tracked (the record of applied names is "
+                    "full); a later import keeps them as user names")
 
 
 def apply_plan(bv, analysis: Analysis, layout: ViewLayout, options: PlanOptions = PlanOptions(), *,
@@ -489,14 +506,14 @@ def apply_plan(bv, analysis: Analysis, layout: ViewLayout, options: PlanOptions 
             except AnalysisCancelled:
                 summary.cancelled = True
                 raise
-            _store_names(bv, imported, added, removed, progress)
+            _store_names(bv, imported, added, removed, summary, progress)
     except AnalysisCancelled:
         summary.reverted = state.reverted
         log("warn", "cancelled while applying; every change of this run was undone" if summary.reverted else
             "cancelled while applying; the changes made so far are kept (use Undo to revert them)")
         summary.applied = not summary.reverted
         if summary.applied:
-            _store_names(bv, imported, added, removed, progress)
+            _store_names(bv, imported, added, removed, summary, progress)
         return summary
     summary.applied = True
     summary.demangled = writer.demangler.count
@@ -528,6 +545,6 @@ def store_record(bv, record: Dict[str, Any]) -> bool:
     try:
         bv.store_metadata(METADATA_KEY, merge_state(stored_state(bv), record))
     except Exception as exc:
-        log("debug", f"could not store metadata: {exc}")
+        log("warn", f"could not store metadata: {exc}")
         return False
     return True

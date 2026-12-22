@@ -26,7 +26,8 @@ from .core.importer import AS_LISTED, AUTO, analyze
 from .core.model import FUNCTION
 from .core.plan import PlanOptions
 from .core.rebase import MappingRequest
-from .core.report import ReportContext, markdown_report, plain, plaintext_report, previous_import, state_record
+from .core.report import (ReportContext, markdown_report, plain, plaintext_report, previous_import, replaced_records,
+                          state_record)
 from .core.text import Limits, parse_offset
 
 __all__ = ["COMMANDS", "MENU", "SETTINGS", "SETTINGS_GROUP", "ImportTask", "Options", "import_command",
@@ -233,7 +234,8 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
     analysis = analyze(data, layout, file_name=name, forced_format=options.format, mapping_request=request,
                        options=plan_options, limits=limits, should_cancel=cancelled, progress=progress)
     del data
-    previous = previous_import(adapter.stored_state(bv), analysis.sha256)
+    old_state = adapter.stored_state(bv)
+    previous = previous_import(old_state, analysis.sha256)
     refused = not analysis.certain
     summary = adapter.apply_plan(bv, analysis, layout, plan_options, dry_run=dry_run or refused,
                                  demangle=options.demangle, progress=progress, cancelled=cancelled)
@@ -245,14 +247,20 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
         adapter.log("warn", f"{name}: the view has no platform, so no functions are created")
     if summary.demangled:
         notes.append(f"{summary.demangled} names were demangled.")
+    if summary.names_store_error:
+        notes.append(f"The record of the names this import applied could not be stored ({summary.names_store_error}); "
+                     "a later import keeps them as user names.")
+    if summary.names_untracked:
+        notes.append(f"At least {summary.names_untracked} applied names are no longer tracked (the record of applied "
+                     "names is full, newest first); a later import keeps them as user names.")
+    if summary.applied:
+        notes.extend(_store_history(bv, analysis, tally, name, old_state))
     title = f"{MENU}: {name}"
     context = ReportContext(title, name, dry_run=dry_run or refused, applied=summary.applied,
                             refused=refused and not dry_run,
                             cancelled=summary.cancelled, reverted=summary.reverted, previous=previous,
                             notes=tuple(notes))
     markdown = markdown_report(analysis, tally, context)
-    if summary.applied:
-        adapter.store_record(bv, state_record(analysis, tally, name, applied=True))
     if show and (options.show_report or dry_run or refused):
         adapter.show_report(bv, title, markdown, plaintext_report(analysis, tally, context))
     if refused and not dry_run:
@@ -273,6 +281,19 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
         "names": tally.names, "functions": tally.functions, "variables": tally.variables, "tags": tally.tags,
         "errors": tally.errors, "previous_import": previous is not None, "report": markdown,
     }
+
+
+def _store_history(bv, analysis, tally, name: str, old_state: Any) -> Tuple[str, ...]:
+    """Add this import to the view's import history; the report notes for what went wrong (none when stored)."""
+    replaced = replaced_records(old_state)
+    if not adapter.store_record(bv, state_record(analysis, tally, name, applied=True)):
+        return ("The import history of this view could not be stored (see the log).",)
+    if replaced is None:
+        return ()
+    adapter.log("warn", f"{name}: the stored import history could not be read (damaged, or written by another "
+                        f"version of this plugin) and was replaced; {replaced} records were dropped")
+    return (f"The import history stored in this view could not be read (damaged, or written by another version of "
+            f"this plugin) and was replaced; {replaced} earlier records were dropped.",)
 
 
 # --------------------------------------------------------------------------- tasks

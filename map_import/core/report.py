@@ -13,8 +13,8 @@ from .model import clean_name
 from .plan import Tally
 
 __all__ = ["METADATA_FORMAT", "METADATA_KEY", "METADATA_VERSION", "NAMES_KEY", "ReportContext", "decode_names",
-           "encode_names", "markdown_report", "md_escape", "merge_state", "name_digest", "plain", "plaintext_report",
-           "previous_import", "state_record"]
+           "encode_names", "encode_names_counted", "markdown_report", "md_escape", "merge_state", "name_digest",
+           "plain", "plaintext_report", "previous_import", "replaced_records", "state_record"]
 
 METADATA_KEY = "map_import.state"
 METADATA_FORMAT = "map-import-state"
@@ -120,7 +120,9 @@ def _overview(analysis: Analysis, context: ReportContext) -> List[Tuple[str, str
         ("SHA-256", analysis.sha256),
         ("Lines", f"{stats.lines} read, {stats.skipped} skipped, {stats.long_lines} over-long"),
         ("Symbols", f"{len(parsed.symbols)} listed ({stats.locals} local), {stats.constants} link-time constants "
-                    f"skipped, {stats.truncated_names} names shortened"),
+                    f"skipped, {stats.truncated_names} names shortened"
+                    + (f", {stats.cleaned_names} names with control or format characters removed"
+                       if stats.cleaned_names else "")),
         ("Address mapping", f"{mapping.strategy} ({mapping.detail}), delta {_delta(mapping.delta)}"),
         ("Fit", f"{_percent(mapping.inside)} of {mapping.sampled} sampled symbols in the view, "
                 f"{_percent(mapping.code_ok)} of sampled functions in executable segments"),
@@ -151,6 +153,10 @@ def _messages(analysis: Analysis, tally: Tally, context: ReportContext) -> List[
                         f"{tally.counts['unchanged']} agree: the map may not match this build.")
     if context.previous is not None:
         messages.append("This file was imported into this view before (same SHA-256).")
+    cleaned = analysis.parsed.stats.cleaned_names
+    if cleaned:
+        messages.append(f"{cleaned} names in the file contained control or format characters, which were removed; "
+                        f"two names that differ only in such characters become the same name.")
     if analysis.plan.outside:
         messages.append("Some symbols lie outside the view. If the map lists memory the view does not map (for "
                         "example RAM with .data and .bss in firmware), add a segment for it and import again.")
@@ -176,7 +182,9 @@ def _sections(analysis: Analysis, tally: Tally) -> List[Tuple[str, List[str], Li
         rows = [[name, _hex(address)] for name, address in plan.outside_examples[:MAX_OUTSIDE_ROWS]]
         tables.append(("Outside the view", ["Name", "Mapped address"], rows, plan.outside))
     if plan.alias_examples:
-        rows = [[_hex(address), name, ", ".join(names)] for address, name, names in plan.alias_examples[:MAX_ALIAS_ROWS]]
+        totals = plan.alias_totals
+        rows = [[_hex(address), name, _alias_cell(names, totals[index] if index < len(totals) else len(names))]
+                for index, (address, name, names) in enumerate(plan.alias_examples[:MAX_ALIAS_ROWS])]
         tables.append(("Several names at one address", ["Address", "Name used", "Other names"], rows,
                        sum(1 for item in plan.items if item.aliases)))
     if plan.overlay_examples:
@@ -187,6 +195,13 @@ def _sections(analysis: Analysis, tally: Tally) -> List[Tuple[str, List[str], Li
         rows = [[text] for text in warnings[:MAX_WARNING_ROWS]]
         tables.append(("Warnings", ["Warning"], rows, len(warnings) + analysis.parsed.warnings_dropped))
     return tables
+
+
+def _alias_cell(names: Tuple[str, ...], total: int) -> str:
+    """The other names at one address, with "(+N more)" when the plan lists only the first of ``total``."""
+    shown = ", ".join(names)
+    more = total - len(names)
+    return f"{shown} (+{more} more)" if more > 0 else shown
 
 
 def markdown_report(analysis: Analysis, tally: Tally, context: ReportContext) -> str:
@@ -281,6 +296,21 @@ def merge_state(old: Any, record: Dict[str, Any]) -> Dict[str, Any]:
     return {"format": METADATA_FORMAT, "version": METADATA_VERSION, "imports": records}
 
 
+def replaced_records(old: Any) -> Optional[int]:
+    """How many stored import records :func:`merge_state` discards because ``old`` cannot be read as this
+    version's history (damaged, foreign or written by a newer version), or ``None`` when nothing is lost.
+
+    ``None`` too when ``old`` is absent (``None``, the first import) or a readable history (an empty one
+    included); ``0`` when the stored value is unreadable and holds no recognizable records.
+    """
+    if old is None or _records(old):
+        return None
+    imports = old.get("imports") if isinstance(old, dict) else None
+    if _current(old) and isinstance(imports, list) and not imports:
+        return None
+    return len(imports) if isinstance(imports, list) else 0
+
+
 def previous_import(state: Any, sha256: str) -> Optional[Dict[str, Any]]:
     """The latest stored import of the file with this SHA-256, or ``None``."""
     for record in reversed(_records(state)):
@@ -316,10 +346,18 @@ def decode_names(value: Any) -> FrozenSet[bytes]:
 
 def encode_names(digests: AbstractSet[bytes], added: Iterable[bytes] = (), removed: AbstractSet[bytes] = frozenset()
                  ) -> bytes:
-    """Packed digests: ``added``, then ``digests`` without ``removed`` (in no particular order; at most
-    :data:`MAX_NAME_DIGESTS`).
+    """Packed digests, as :func:`encode_names_counted` gives them (without the count of digests left out)."""
+    return encode_names_counted(digests, added, removed)[0]
 
-    The newly added digests are kept first when the cap is reached.  Nothing
+
+def encode_names_counted(digests: AbstractSet[bytes], added: Iterable[bytes] = (),
+                         removed: AbstractSet[bytes] = frozenset()) -> Tuple[bytes, int]:
+    """Packed digests: ``added``, then ``digests`` without ``removed`` (in no particular order; at most
+    :data:`MAX_NAME_DIGESTS`), and how many digests the cap left out.
+
+    The newly added digests are kept first when the cap is reached; the
+    count tells the caller how many applied names are no longer tracked (a
+    later import then keeps them as user names).  Nothing
     is sorted, and the digests are packed :data:`_PACK_CHUNK` at a time, so
     no single C-level call runs over the whole set (millions of digests).
     """
@@ -327,5 +365,6 @@ def encode_names(digests: AbstractSet[bytes], added: Iterable[bytes] = (), remov
     kept = (d for d in digests if d not in removed and d not in fresh and len(d) == _DIGEST_BYTES)
     chosen = chain(islice(fresh, MAX_NAME_DIGESTS), islice(kept, max(0, MAX_NAME_DIGESTS - len(fresh))))
     chunks = list(iter(lambda: b"".join(islice(chosen, _PACK_CHUNK)), b""))
-    return b"".join(chunks)
+    dropped = max(0, len(fresh) - MAX_NAME_DIGESTS) + sum(1 for _digest in kept)
+    return b"".join(chunks), dropped
 

@@ -88,6 +88,9 @@ class Plan:
     outside_examples: Tuple[Tuple[str, Optional[int]], ...] = ()
     alias_examples: Tuple[Tuple[int, str, Tuple[str, ...]], ...] = ()
     overlay_examples: Tuple[Tuple[int, Tuple[str, ...]], ...] = ()
+    #: How many other names each address of ``alias_examples`` has in all (same order; an example lists at most
+    #: :data:`MAX_ALIASES` of them).  Empty for a plan built without it: the examples then count as complete.
+    alias_totals: Tuple[int, ...] = ()
 
 
 def _priority(item: ResolvedSymbol) -> Tuple[int, int, int, int]:
@@ -163,6 +166,7 @@ class _Counts:
     downgraded: int = 0
     outside_examples: List[Tuple[str, Optional[int]]] = field(default_factory=list)
     alias_examples: List[Tuple[int, str, Tuple[str, ...]]] = field(default_factory=list)
+    alias_totals: List[int] = field(default_factory=list)
     overlay_examples: List[Tuple[int, Tuple[str, ...]]] = field(default_factory=list)
 
 
@@ -187,7 +191,7 @@ def build_plan(resolved: Iterable[ResolvedSymbol], layout: ViewLayout, options: 
     _drop(inside, poll)
     return Plan(tuple(items), counts.outside, unresolved, counts.aliases_total, counts.conflicts, counts.downgraded,
                 counts.dropped, tuple(counts.outside_examples), tuple(counts.alias_examples),
-                tuple(counts.overlay_examples))
+                tuple(counts.overlay_examples), tuple(counts.alias_totals))
 
 
 def _place(resolved: Iterable[ResolvedSymbol], layout: ViewLayout, include_local: bool, poll: Callable[[], None],
@@ -336,6 +340,7 @@ def _aliases(primary: MapSymbol, names: List[str], total: int, address: int,
     counts.aliases_total += total
     if names and len(counts.alias_examples) < MAX_EXAMPLES:
         counts.alias_examples.append((address, primary.name, tuple(names[:MAX_ALIASES])))
+        counts.alias_totals.append(total)
     return primary, names
 
 
