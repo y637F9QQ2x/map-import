@@ -105,7 +105,12 @@ def analyze(data, layout: ViewLayout, *, file_name: str = "", forced_format: str
     def read_progress(done: int, total: int) -> None:
         say(f"Reading the {detection.title} ({100 * done // max(total, 1)}%)")
 
-    lines = iter_lines(view, encoding, limits, should_cancel, read_progress)
+    replaced = [0]
+
+    def count_replaced(number: int) -> None:
+        replaced[0] += number
+
+    lines = iter_lines(view, encoding, limits, should_cancel, read_progress, count_replaced)
     parser_for(detection.dialect)(lines, collector)
     parsed = collector.finish()
     if not parsed.symbols:
@@ -121,6 +126,9 @@ def analyze(data, layout: ViewLayout, *, file_name: str = "", forced_format: str
     warnings = []
     if encoding not in ("utf-8", "utf-8-sig"):
         warnings.append(f"The file was read as {encoding}.")
+    if replaced[0]:
+        warnings.append(f"{replaced[0]} undecodable byte sequences were replaced with U+FFFD (names that contain it "
+                        "differ from the file).")
     if parsed.stats.long_lines:
         warnings.append(f"{parsed.stats.long_lines} lines longer than {limits.max_line_chars} characters were "
                         "skipped.")

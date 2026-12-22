@@ -175,6 +175,19 @@ def test_warnings_for_encodings_and_long_lines():
     assert len(analyze(utf16, L.raw()).plan.items) == 3
 
 
+def test_undecodable_bytes_after_the_sniff_window_are_reported():
+    # A clean UTF-8 head longer than the 64 KiB sniff window, then a Latin-1 name: the file is read as UTF-8.
+    head = b"# " + b"x" * 1000 + b"\n"
+    late = head * 70 + F.list_address_name().replace(b"osInitialize", b"os\xe9Initialize")
+    analysis = analyze(late, L.raw())
+    assert not any("was read as" in w for w in analysis.warnings)
+    assert "os\ufffdInitialize" in [item.name for item in analysis.plan.items]
+    assert "1 undecodable byte sequences were replaced with U+FFFD (names that contain it differ from the file)." \
+        in analysis.warnings
+    clean = head * 70 + F.list_address_name().replace(b"osInitialize", "os\ufffdInitialize".encode("utf-8"))
+    assert not any("U+FFFD" in w for w in analyze(clean, L.raw()).warnings)
+
+
 def test_argument_checks():
     with pytest.raises(ValueError):
         analyze(F.msvc_map(), L.pe(), forced_format="cobol")

@@ -70,6 +70,31 @@ def test_invalid_bytes_are_replaced():
     assert lines(b"ab\xffcd\n") == [(1, "ab\ufffdcd")]
 
 
+def _replacements(data, encoding="utf-8", **limits):
+    counts = []
+    result = list(iter_lines(data, encoding, Limits(**limits), on_replaced=counts.append))
+    assert all(n > 0 for n in counts)
+    return result, sum(counts)
+
+
+def test_replacements_are_counted_in_every_window_split():
+    real = "\ufffd".encode("utf-8")
+    data = b"a" + real + b"\xe9b\n" + real + b"c\xff\xfe\n\xef\xbf" + real + b"\n"
+    expected = list(iter_lines(data, "utf-8"))
+    for window in range(1, len(data) + 2):
+        result, replaced = _replacements(data, window=window)
+        assert result == expected and replaced == 4, window
+    assert _replacements(real * 5 + b"\n", window=2) == ([(1, "\ufffd" * 5)], 0)
+    assert _replacements(codecs.BOM_UTF8 + b"x\x80\n", "utf-8-sig")[1] == 1
+
+
+def test_replacements_are_not_reported_for_other_codecs():
+    counts = []
+    assert list(iter_lines(b"\xff\xfe", "latin-1", on_replaced=counts.append)) == [(1, "\u00ff\u00fe")]
+    list(iter_lines(b"a\x00\x00\xd8", "utf-16-le", on_replaced=counts.append))
+    assert counts == []
+
+
 def test_over_long_lines_are_skipped_without_buffering():
     data = b"short\n" + b"x" * 50 + b"\nafter\n" + b"y" * 20
     assert lines(data, max_line_chars=10, window=7) == [(1, "short"), (2, None), (3, "after"), (4, None)]

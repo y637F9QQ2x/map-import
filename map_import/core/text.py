@@ -25,6 +25,8 @@ __all__ = ["Limits", "head_lines", "iter_lines", "parse_dec", "parse_hex", "pars
 SNIFF_BYTES = 64 * 1024
 #: Lines between two cancellation polls.
 POLL_LINES = 4096
+#: The UTF-8 bytes of U+FFFD, which a file may hold as text (so it is no replacement).
+_FFFD_UTF8 = "\ufffd".encode("utf-8")
 #: Longest numeric token accepted at all (leading zeros included).
 MAX_TOKEN = 40
 _HEX = "0123456789abcdefABCDEF"
@@ -90,7 +92,8 @@ def sniff_encoding(head: bytes) -> str:
 
 def iter_lines(data, encoding: str, limits: Limits = Limits(),
                should_cancel: Optional[Callable[[], bool]] = None,
-               progress: Optional[Callable[[int, int], None]] = None) -> Iterator[Tuple[int, Optional[str]]]:
+               progress: Optional[Callable[[int, int], None]] = None,
+               on_replaced: Optional[Callable[[int], None]] = None) -> Iterator[Tuple[int, Optional[str]]]:
     """An iterator of ``(line number, text)`` for every line of ``data`` (1-based numbers).
 
     CRLF, LF and lone CR all end a line (a CR at the end of a window is held
@@ -99,7 +102,10 @@ def iter_lines(data, encoding: str, limits: Limits = Limits(),
     ``limits.max_lines`` lines raise :class:`LimitError`; ``should_cancel``
     is asked before every window is decoded (so also inside very long
     lines) and every 4096 lines, and ``progress(done, total)`` is called
-    after every window with byte counts.  Raises :class:`ValueError` for an
+    after every window with byte counts.  Undecodable bytes become U+FFFD;
+    for a UTF-8 codec, ``on_replaced(n)`` is called after every window in
+    which ``n`` (> 0) such replacements were made (a U+FFFD the file itself
+    holds is not counted).  Raises :class:`ValueError` for an
     unknown encoding and :class:`TypeError` for a buffer that is not flat
     bytes.
     """
@@ -110,19 +116,25 @@ def iter_lines(data, encoding: str, limits: Limits = Limits(),
     view = memoryview(data)
     if view.ndim != 1 or view.itemsize != 1:
         raise TypeError("data must be a flat buffer of bytes")
-    return chain.from_iterable(_line_runs(view, decoder, limits, should_cancel, progress))
+    if on_replaced is not None and codecs.lookup(encoding).name not in ("utf-8", "utf-8-sig"):
+        on_replaced = None
+    return chain.from_iterable(_line_runs(view, decoder, limits, should_cancel, progress, on_replaced))
 
 
 def _line_runs(view: memoryview, decoder: codecs.IncrementalDecoder, limits: Limits,
                should_cancel: Optional[Callable[[], bool]],
-               progress: Optional[Callable[[int, int], None]]) -> Iterator[Iterable[Tuple[int, Optional[str]]]]:
+               progress: Optional[Callable[[int, int], None]],
+               on_replaced: Optional[Callable[[int], None]] = None) -> Iterator[Iterable[Tuple[int, Optional[str]]]]:
     """The lines of :func:`iter_lines` in runs: each run is part of one window and ends where a poll is due.
 
     A run pairs a ``range`` of line numbers with a slice of the window's split
     text in C (``zip``), so a file of millions of short lines is handed out
     without Python work per line.  The line that is still open at the end of
     a window is kept in ``pending`` (at most ``max_line_chars`` characters)
-    until a later window ends it.
+    until a later window ends it.  ``on_replaced`` gets the number of U+FFFD
+    the decoder made in a window: those in the text minus the encoded U+FFFD
+    whose last byte is in the window (each one is counted in exactly one
+    window, also when the window boundary splits it).
     """
     total = len(view)
     window = limits.window
@@ -139,6 +151,10 @@ def _line_runs(view: memoryview, decoder: codecs.IncrementalDecoder, limits: Lim
             raise AnalysisCancelled("cancelled while reading the file")
         final = pos + window >= total
         text = decoder.decode(bytes(view[pos:pos + window]), final)
+        if on_replaced is not None and "\ufffd" in text:
+            replaced = text.count("\ufffd") - bytes(view[max(0, pos - 2):pos + window]).count(_FFFD_UTF8)
+            if replaced > 0:
+                on_replaced(replaced)
         pos = min(total, pos + window)
         if carry_cr:
             text = "\r" + text
