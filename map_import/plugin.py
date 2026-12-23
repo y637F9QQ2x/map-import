@@ -251,8 +251,9 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
         notes.append(f"The record of the names this import applied could not be stored ({summary.names_store_error}); "
                      "a later import keeps them as user names.")
     if summary.names_untracked:
-        notes.append(f"At least {summary.names_untracked} applied names are no longer tracked (the record of applied "
-                     "names is full, newest first); a later import keeps them as user names.")
+        notes.append(f"{summary.names_untracked} entries of the record of applied names (of this or earlier imports) "
+                     "were dropped (the record is full, newest first); a later import keeps the names they stand for, "
+                     "if still applied, as user names.")
     if summary.applied:
         notes.extend(_store_history(bv, analysis, tally, name, old_state))
     title = f"{MENU}: {name}"
@@ -285,6 +286,11 @@ def execute(bv, path: str, request: MappingRequest, *, dry_run: bool, options: O
 
 def _store_history(bv, analysis, tally, name: str, old_state: Any) -> Tuple[str, ...]:
     """Add this import to the view's import history; the report notes for what went wrong (none when stored)."""
+    if isinstance(old_state, adapter.UnreadableState):
+        adapter.log("warn", f"{name}: the stored import history could not be read ({old_state.error}); it was kept "
+                            "and this import was not added to it")
+        return (f"The import history stored in this view could not be read ({old_state.error}); it was kept and "
+                f"this import was not added to it.",)
     replaced = replaced_records(old_state)
     if not adapter.store_record(bv, state_record(analysis, tally, name, applied=True)):
         return ("The import history of this view could not be stored (see the log).",)

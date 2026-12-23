@@ -77,6 +77,29 @@ def test_truncated_names_count_as_cleaned_only_when_characters_were_removed():
     assert parsed.stats.truncated_names == 3 and parsed.stats.cleaned_names == 1
 
 
+def test_removed_characters_count_at_the_ends_and_at_the_cut():
+    limits = Limits(max_name_chars=8)
+    collector = Collector("list", "List", limits)
+    assert collector.symbol("abcdefgh\x01ijkl", 0x10)  # truncated; the removed character was examined at the cut
+    assert collector.symbol("tail\u2028", 0x14)  # a line separator the trim removes
+    assert collector.symbol("\x1flead", 0x18)  # a control character the trim removes
+    assert collector.symbol("next\x85", 0x1C)
+    assert collector.symbol("  spaced  ", 0x20)  # plain spaces: trimmed only, not counted
+    assert collector.symbol("abcdefghijkl\u2028", 0x24)  # cut before the separator: not examined, not counted
+    parsed = collector.finish()
+    assert [s.name for s in parsed.symbols] == ["abcdefgh", "tail", "lead", "next", "spaced", "abcdefgh"]
+    assert parsed.stats.cleaned_names == 4 and parsed.stats.truncated_names == 2
+
+
+def test_stripped_drop_characters_are_all_the_whitespace_of_dropped_categories():
+    from map_import.core import model
+    import sys
+    import unicodedata
+    expected = {char for char in map(chr, range(sys.maxunicode + 1))
+                if char.isspace() and unicodedata.category(char) in model._DROP_CATEGORIES}
+    assert set(model._STRIPPED_DROPS) == expected
+
+
 def test_stats_keep_their_positional_fields():
     stats = Stats(1, 2, 3, 4, 5, 6)
     assert stats.truncated_names == 6 and stats.cleaned_names == 0
@@ -121,6 +144,22 @@ def test_alias_rows_say_how_many_names_they_leave_out(count):
     assert f"(+{others - 16} more)" in plaintext_report(analysis, Tally(), context(dry_run=True))
 
 
+def test_alias_overflow_marker_survives_long_names():
+    address = 0x1100
+    group = [ResolvedSymbol(address, MapSymbol(f"a_rather_long_function_name_{index:03d}", address, kind=FUNCTION,
+                                               line=1)) for index in range(40)]
+    plan = build_plan(group, _layout())
+    assert plan.alias_totals == (39,) and sum(len(n) for n in plan.alias_examples[0][2]) > report_module.MAX_SHOWN
+    analysis = _with_plan(analyze(F.list_address_name(), L.raw()), plan)
+    markdown = markdown_report(analysis, Tally(), context(dry_run=True))
+    plaintext = plaintext_report(analysis, Tally(), context(dry_run=True))
+    assert "... (+23 more) |" in markdown
+    assert "... (+23 more)" in plaintext
+    cell = report_module._alias_cell(plan.alias_examples[0][2], 39)
+    assert cell.endswith("... (+23 more)") and len(cell) <= report_module.MAX_SHOWN
+    assert report_module.plain(cell, report_module.MAX_SHOWN) == cell
+
+
 def test_alias_rows_without_overflow_or_totals_are_unchanged():
     plan = build_plan(_group(3), _layout())
     assert plan.alias_totals == (2,)
@@ -159,13 +198,16 @@ def test_encode_names_counted_reports_what_the_cap_drops(monkeypatch):
 
 def test_dropped_digests_are_logged_and_reported(monkeypatch, write):
     first = plugin.run_import(V.pe_x64(), write(F.msvc_map(), "v1.map"))
-    assert "no longer tracked" not in first["report"] and not any("no longer tracked" in t for t in warnings())
+    assert "record of applied names" not in first["report"] and \
+        not any("record of applied names" in t for t in warnings())
     monkeypatch.setattr(report_module, "MAX_NAME_DIGESTS", 4)
     view = V.pe_x64()
     second = plugin.run_import(view, write(F.msvc_map(), "v2.map"))
     assert second["applied"] and second["names"] == 10 and len(adapter.stored_names(view)) == 4
-    assert any(t.startswith("at least 6 applied names are no longer tracked") for t in warnings())
-    assert "> At least 6 applied names are no longer tracked" in second["report"]
+    assert any(t.startswith("6 entries of the record of applied names were dropped") for t in warnings())
+    assert "> 6 entries of the record of applied names (of this or earlier imports) were dropped" in second["report"]
+    # the count is of recorded digests, which may stand for names no longer applied: no "at least N names" claim
+    assert "At least 6" not in second["report"] and "if still applied" in second["report"]
 
 
 def test_dropped_digests_reach_the_apply_summary(monkeypatch):
@@ -248,6 +290,41 @@ def test_an_unreadable_history_is_replaced_with_a_warning_and_a_note(write):
     assert stored["version"] == 1 and len(stored["imports"]) == 1
     again = plugin.run_import(view, write(F.msvc_map()))
     assert "could not be read" not in again["report"]
+
+
+def _failing_history_read(monkeypatch, view):
+    real = type(view).query_metadata
+
+    def query(self, key):
+        if key == adapter.METADATA_KEY:
+            raise RuntimeError("metadata is locked")
+        return real(self, key)
+
+    monkeypatch.setattr(type(view), "query_metadata", query)
+
+
+def test_a_history_that_cannot_be_read_is_kept_with_a_warning_and_a_note(monkeypatch, write):
+    view = V.pe_x64()
+    history = {"format": METADATA_FORMAT, "version": 1, "imports": [{"sha256": "a" * 64, "file": "old.map"}]}
+    view.store_metadata(adapter.METADATA_KEY, history)
+    _failing_history_read(monkeypatch, view)
+    result = plugin.run_import(view, write(F.msvc_map()))
+    assert result["applied"]
+    assert any("could not be read (metadata is locked)" in t and "not added" in t for t in warnings())
+    assert "> The import history stored in this view could not be read (metadata is locked); it was kept" \
+        in result["report"]
+    assert view._metadata[adapter.METADATA_KEY] == history  # not overwritten
+
+
+def test_store_record_refuses_to_overwrite_an_unreadable_history(monkeypatch):
+    view = V.pe_x64()
+    view.store_metadata(adapter.METADATA_KEY, {"format": "kept"})
+    _failing_history_read(monkeypatch, view)
+    state = adapter.stored_state(view)
+    assert isinstance(state, adapter.UnreadableState) and state.error == "metadata is locked"
+    assert not adapter.store_record(view, {"file": "a.map", "sha256": "a" * 64})
+    assert view._metadata[adapter.METADATA_KEY] == {"format": "kept"}
+    assert any("could not read the stored import history (metadata is locked)" in t for t in warnings())
 
 
 def test_a_first_import_has_no_history_note(write):

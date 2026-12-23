@@ -198,10 +198,17 @@ def _sections(analysis: Analysis, tally: Tally) -> List[Tuple[str, List[str], Li
 
 
 def _alias_cell(names: Tuple[str, ...], total: int) -> str:
-    """The other names at one address, with "(+N more)" when the plan lists only the first of ``total``."""
+    """The other names at one address, with "(+N more)" when the plan lists only the first of ``total``.
+
+    The names are cut so that the cell, suffix included, fits :data:`MAX_SHOWN`
+    and the suffix survives the cell's own cut.
+    """
     shown = ", ".join(names)
     more = total - len(names)
-    return f"{shown} (+{more} more)" if more > 0 else shown
+    if more <= 0:
+        return shown
+    suffix = f" (+{more} more)"
+    return plain(shown, MAX_SHOWN - len(suffix) - len("...")) + suffix
 
 
 def markdown_report(analysis: Analysis, tally: Tally, context: ReportContext) -> str:
@@ -356,8 +363,9 @@ def encode_names_counted(digests: AbstractSet[bytes], added: Iterable[bytes] = (
     :data:`MAX_NAME_DIGESTS`), and how many digests the cap left out.
 
     The newly added digests are kept first when the cap is reached; the
-    count tells the caller how many applied names are no longer tracked (a
-    later import then keeps them as user names).  Nothing
+    count tells the caller how many digests were dropped (some may stand for
+    names no longer applied; a later import keeps the names of the others as
+    user names).  Nothing
     is sorted, and the digests are packed :data:`_PACK_CHUNK` at a time, so
     no single C-level call runs over the whole set (millions of digests).
     """

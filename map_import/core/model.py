@@ -56,6 +56,8 @@ _DATA_PARTS = frozenset({
     "extab", "switch", "ebss", "sysmem", "stack", "heap", "idata", "pdata", "xdata", "tls", "pinit", "binit",
 })
 _DROP_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+#: The whitespace characters ``str.strip`` removes that belong to a dropped category.
+_STRIPPED_DROPS = "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f\x85\u2028\u2029"
 _MANGLED_PREFIXES = ("?", "_Z", "__Z", "_R", "@", "$s")
 _QUALIFIERS = frozenset({"const", "volatile", "&", "&&", "noexcept"})
 #: Longest name handed to a demangler (real mangled names are shorter; native demanglers recurse per nesting level).
@@ -143,20 +145,42 @@ def clean_name(raw: str, max_chars: int) -> Tuple[str, bool]:
     long run of them costs bounded work; a name with characters left
     unexamined counts as truncated.
     """
+    name, truncated, _removed = _clean_name_ex(raw, max_chars)
+    return name, truncated
+
+
+def _clean_name_ex(raw: str, max_chars: int) -> Tuple[str, bool, bool]:
+    """:func:`clean_name` as ``(name, truncated, removed)``.
+
+    ``removed`` is set when a control, format or line-separator character was
+    dropped: by the trim at the start (or at the end of a name that is not
+    cut), or inside the examined part before the cut (characters past the cut
+    are not examined and do not count).
+    """
     text = raw.strip()
+    lead = len(raw) - len(raw.lstrip()) if len(text) != len(raw) else 0
+    removed = lead > 0 and _has_stripped_drop(raw[:lead])
+    trailing = len(text) + lead != len(raw) and _has_stripped_drop(raw[lead + len(text):])
     if len(text) <= max_chars and text.isprintable():
-        return text, False
+        return text, False, removed or trailing
     out: List[str] = []
     examined = max_chars * 4 + 16
     truncated = len(text) > examined
     for char in text[:examined]:
         if unicodedata.category(char) in _DROP_CATEGORIES:
+            removed = True
             continue
         if len(out) >= max_chars:
             truncated = True
             break
         out.append(char)
-    return "".join(out).strip(), truncated
+    # trailing characters the trim removed lie past the cut of a truncated name
+    return "".join(out).strip(), truncated, removed or (trailing and not truncated)
+
+
+def _has_stripped_drop(ends: str) -> bool:
+    """Whether ``ends`` (removed by ``str.strip``) holds a character of a dropped category."""
+    return any(char in ends for char in _STRIPPED_DROPS)
 
 
 def kind_from_section(name: Optional[str]) -> Optional[str]:
@@ -364,7 +388,7 @@ class Collector:
         """
         if kind not in KINDS or binding not in BINDINGS:
             raise ValueError(f"bad kind {kind!r} or binding {binding!r}")
-        name, truncated = clean_name(raw_name, self.limits.max_name_chars)
+        name, truncated, removed = _clean_name_ex(raw_name, self.limits.max_name_chars)
         if not name or (address is None and location is None) or \
                 (address is not None and not 0 <= address < ADDRESS_LIMIT):
             self.skipped += 1
@@ -373,7 +397,7 @@ class Collector:
             raise LimitError(f"the file lists more than {self.limits.max_symbols} symbols", line or None)
         if truncated:
             self.truncated_names += 1
-        if name is not raw_name and _characters_removed(raw_name, name, truncated):
+        if removed:
             self.cleaned_names += 1
         if binding == LOCAL:
             self.locals += 1
@@ -437,19 +461,6 @@ class Collector:
                       self.cleaned_names)
         return ParsedMap(self.dialect, self.title, tuple(self._symbols), tuple(self._sections),
                          self.preferred_base, self.arm_target, stats, tuple(self._warnings), self.warnings_dropped)
-
-
-def _characters_removed(raw: str, name: str, truncated: bool) -> bool:
-    """Whether :func:`clean_name` removed characters from inside ``raw`` to give ``name`` (not only trimmed it).
-
-    An untruncated name differs from the trimmed ``raw``; a truncated one is
-    no longer its prefix (it keeps every examined character up to the cut, so
-    a removed character shows as a mismatch before it).
-    """
-    text = raw.strip()
-    if truncated:
-        return not text.startswith(name)
-    return name != text
 
 
 def _map_symbol(name: str, address: Optional[int], location: Optional[Tuple[int, int]], kind: str,

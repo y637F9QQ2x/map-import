@@ -16,7 +16,8 @@ from .core.rebase import Region, ViewLayout, ViewSection
 from .core.report import METADATA_KEY, NAMES_KEY, decode_names, encode_names_counted, merge_state, name_digest, plain
 
 __all__ = [
-    "LOGGER_NAME", "METADATA_KEY", "NAMES_KEY", "TAG_ICON", "TAG_TYPE", "ApplySummary", "Demangler", "apply_plan",
+    "LOGGER_NAME", "METADATA_KEY", "NAMES_KEY", "TAG_ICON", "TAG_TYPE", "ApplySummary", "Demangler",
+    "UnreadableState", "apply_plan",
     "data_type", "layout_from_view", "log", "read_existing", "show_message", "show_report", "store_record",
     "stored_names", "stored_state", "ui_enabled",
 ]
@@ -252,7 +253,8 @@ class ApplySummary:
     reverted: bool = False
     no_platform: bool = False
     demangled: int = 0
-    #: Applied names (of this import or earlier ones) that the record of applied names had no room left for.
+    #: Entries (name digests of this import or earlier ones, some possibly no longer applied) that the record of
+    #: applied names had no room left for.
     names_untracked: int = 0
     #: Why the record of applied names could not be stored ("" when it was stored or nothing needed storing).
     names_store_error: str = ""
@@ -450,8 +452,8 @@ def _store_names(bv, imported: AbstractSet[bytes], added: List[bytes], removed: 
         return
     if dropped:
         summary.names_untracked = dropped
-        log("warn", f"at least {dropped} applied names are no longer tracked (the record of applied names is "
-                    "full); a later import keeps them as user names")
+        log("warn", f"{dropped} entries of the record of applied names were dropped (the record is full); a later "
+                    "import keeps the names they stand for, if still applied, as user names")
 
 
 def apply_plan(bv, analysis: Analysis, layout: ViewLayout, options: PlanOptions = PlanOptions(), *,
@@ -529,21 +531,39 @@ def apply_plan(bv, analysis: Analysis, layout: ViewLayout, options: PlanOptions 
 # --------------------------------------------------------------------------- stored history (view metadata)
 
 
+@dataclass(frozen=True)
+class UnreadableState:
+    """What :func:`stored_state` returns when reading the history failed (it may exist and must not be overwritten)."""
+
+    error: str
+
+
 def stored_state(bv) -> Any:
-    """``bv.query_metadata(METADATA_KEY)``, or ``None`` when absent or unreadable (the core validates it)."""
+    """``bv.query_metadata(METADATA_KEY)`` (the core validates it), ``None`` when absent, or an
+    :class:`UnreadableState` when the read itself failed."""
     getter = getattr(bv, "query_metadata", None)
     if not callable(getter):
         return None
     try:
         return getter(METADATA_KEY)
-    except Exception:  # KeyError when absent; any other failure counts as absent too
+    except KeyError:
         return None
+    except Exception as exc:
+        return UnreadableState(plain(exc, 256) or type(exc).__name__)
 
 
 def store_record(bv, record: Dict[str, Any]) -> bool:
-    """Add ``record`` to the import history in the view's metadata (corrupt or newer history is replaced)."""
+    """Add ``record`` to the import history in the view's metadata (corrupt or newer history is replaced).
+
+    When the stored history cannot be read at all, nothing is stored (it is
+    not overwritten) and ``False`` is returned.
+    """
+    old = stored_state(bv)
+    if isinstance(old, UnreadableState):
+        log("warn", f"could not read the stored import history ({old.error}); this import was not added to it")
+        return False
     try:
-        bv.store_metadata(METADATA_KEY, merge_state(stored_state(bv), record))
+        bv.store_metadata(METADATA_KEY, merge_state(old, record))
     except Exception as exc:
         log("warn", f"could not store metadata: {exc}")
         return False
