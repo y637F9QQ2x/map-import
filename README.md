@@ -1,11 +1,12 @@
 # Symbol Map Import
 
-Applies a linker map or a text symbol list to the open view in Binary Ninja:
-it reads the file, works out where its addresses sit in the view, names
-every symbol, creates functions for code symbols and data variables for data
-symbols whose size or type the file states, and does all of it as one undo
-step with a Markdown report. Names you gave and imports are never
-overwritten; names an earlier import applied are updated by a newer map.
+Symbol Map Import applies a linker map or a text symbol list to the open
+view in Binary Ninja. It reads the file, works out where its addresses sit in
+the view, names the symbols that land in the view, creates functions for code
+symbols and data variables for data symbols whose size or type the file
+states, and applies all of it as one undo step with a Markdown report. Names
+you gave and imports are kept; a newer map updates the names an earlier
+import applied.
 
 It reads Microsoft LINK `/MAP` files, GNU ld and LLVM lld `-Map` files, Arm
 armlink (Keil) symbol tables, IAR ILINK and TI linker maps, splat
@@ -19,90 +20,109 @@ from the `Symbol Map Import` logger.
 
 ## Features
 
-- **Format detection.** The opening lines of the file decide its format:
-  marker lines for the linker maps (`Publics by Value`, `Linker script and
-  memory map`, the lld column header, `Image Symbol Table`, `*** ENTRY LIST`,
-  the TI global symbol table, and the headings that open GNU ld and armlink
-  maps, so long archive, discarded-section or cross-reference lists before
-  the symbols do not matter), the line grammar for the symbol files and
-  lists. The `map_import.format` setting picks a reader by hand when needed.
-- **Linker maps.**
-  - Microsoft LINK `/MAP`: publics and static symbols, the `f` flag for
-    functions, the contribution table for sections and classes,
-    `<absolute>` constants skipped, `<linker-defined>` symbols as labels,
-    symbols outside every section (segment `0000` with an `Rva+Base`
-    address, as Symbol Exporter writes them) at their address. Maps in the
-    same layout without the `Rva+Base` column (as other tools write them)
-    are resolved by `segment:offset` through the view's section names, or by
-    section order when the counts agree.
-  - GNU ld `-Map`: output and input sections (also wrapped onto the next
-    line), symbols with their kind from the input section, exact sizes for
-    symbols in an input section named after them (`-ffunction-sections`,
-    `-fdata-sections`) and for `COMMON` blocks, assignments and `PROVIDE`
-    as labels; discarded and debug sections are skipped. This includes
-    mingw-w64 maps of PE images (`.text$mn`, `.idata$5` and `__imp_` entries).
-  - LLVM lld `-Map` (ELF): 32- and 64-bit column layouts with or without the
-    LMA column (also the older zero-padded layout), symbol sizes from the
-    size column, assignments of `.` or of a plain number as labels (lld
-    prints the location counter, not the value, so assignments of other
-    expressions are counted as link-time constants and skipped), Arm mapping
-    symbols (`$a`, `$t`, `$d`, `$x`) skipped. The same reader takes the
-    `/lldmap` file of lld-link (relative virtual addresses, placed on a PE
-    view by matching its sections).
-  - Arm armlink (Keil): local and global symbol tables, `Thumb Code` entries
-    as Thumb functions at the even address, data sizes, execution regions.
-  - IAR ILINK: the entry list with long names on their own line, `'` digit
-    separators, global, local and weak (`Wk`) entries, Thumb functions on Arm
-    targets, linker-created entries as labels.
-  - TI linkers (Arm, Arm Clang, MSP430, C2000, C6000, ARP32, PRU): the global
-    symbols sorted by address, kinds from the section allocation map (on
-    C2000 from the sections of the symbol's own page), Thumb functions on
-    Arm, linker constants such as `__STACK_SIZE` skipped.
-- **Symbol files and lists.** splat `symbol_addrs.txt` (types, sizes,
-  `rom:`/`segment:` overlays, `ignore:true`), decomp-toolkit `symbols.txt`
-  (sections, types, scopes, sizes, element types), and one-symbol-per-line
-  lists: `address name` (n64sym), `address [size] letter name` (`nm`,
-  `nm -S` with or without the size column on each line, `nm -C` with
-  demangled names such as `ns::K::f(int) const` and GCC clones such as
-  `f(int) [clone .cold]`, `System.map`, `/proc/kallsyms`),
-  `name address [f|l]` (Ghidra ImportSymbolsScript) and
-  `address,type,name` (Project64 `.sym`).
-- **Address mapping with a fit check.** The addresses can be taken as listed,
-  moved from the map's preferred load address to the view's image base
-  (a rebased PE), moved by the most common difference between equally named
-  sections (a position-independent ELF loaded at another base), read as
-  offsets from the image base, or moved by an offset you type. Each candidate
-  is measured on a sample of up to 20,000 symbols: the share that lands in
-  the view's segments and the share of functions that land in executable
-  segments. Automatic mode applies a mapping only when it places at least
-  half of the sample in the view, or at least 90% of the sampled functions
-  (8 or more) in executable segments (a firmware image loaded without the
-  RAM its map lists); otherwise it applies nothing, and the report lists
-  what was tried.
-- **What is applied.** A symbol per address (functions, data and labels;
-  global, weak and local bindings), a function at every code symbol that has
-  none (on the Thumb platform for Thumb functions: armlink, IAR and TI type
-  columns, and odd function addresses in lld maps and `nm` lists on a view
-  that can hold Thumb code), and a data variable at every data symbol with a
-  stated size or type where the view has none (an integer, float, character
-  or string type, or a byte array). Mangled names are demangled with the
-  demanglers Binary Ninja has, and names that are already demangled
-  (`ns::K::f(int) const`) get a short name. Several names at one address are
-  reported as aliases of one primary name.
-- **What is kept and what is updated.** Names you gave stay and their
-  addresses get one `Map Name Kept` tag; imports and existing data variables
-  are never replaced; names that analysis or the loader made are replaced
-  unless `map_import.replaceAutoNames` is off. Names an earlier import
-  applied, and that nobody changed since, are replaced by the names of a
-  newer map (the iterative workflow of decompilation projects); a name you
-  typed over one of them is yours and stays. Importing the same file again
-  changes nothing.
-- **Bounded work.** The file is read in 1 MiB windows with progress and
-  Cancel (asked before every window, also inside very long lines);
-  cancelling while changes are written undoes all of them. Files over
-  256 MiB, 16 million lines or 2 million symbols are refused with a message,
-  lines over 65,536 characters are skipped and counted, and names are cut at
-  4096 characters.
+### Format detection
+
+The opening lines of the file decide its format. Linker maps are recognized
+by marker lines: `Publics by Value`, `Linker script and memory map`, the lld
+column header, `Image Symbol Table`, `*** ENTRY LIST`, the TI global symbol
+table, and the headings that open GNU ld and armlink maps. Because those
+headings count as markers, long archive, discarded-section or cross-reference
+lists before the symbols do not matter. Symbol files and lists are recognized
+by their line grammar. The `map_import.format` setting picks a reader by hand
+when needed.
+
+### Linker maps
+
+- Microsoft LINK `/MAP`: publics and static symbols, the `f` flag for
+  functions, the contribution table for sections and classes, `<absolute>`
+  constants skipped, `<linker-defined>` symbols as labels, symbols outside
+  every section (segment `0000` with an `Rva+Base` address, as Symbol
+  Exporter writes them) at their address. Maps in the same layout without
+  the `Rva+Base` column (as other tools write them) are resolved by
+  `segment:offset` through the view's section names, or by section order
+  when the counts agree.
+- GNU ld `-Map`: output and input sections (also wrapped onto the next
+  line), symbols with their kind from the input section, exact sizes for
+  symbols in an input section named after them (`-ffunction-sections`,
+  `-fdata-sections`) and for `COMMON` blocks, assignments and `PROVIDE` as
+  labels; discarded and debug sections are skipped. This includes mingw-w64
+  maps of PE images (`.text$mn`, `.idata$5` and `__imp_` entries).
+- LLVM lld `-Map` (ELF): 32- and 64-bit column layouts with or without the
+  LMA column (also the older zero-padded layout), symbol sizes from the size
+  column, assignments of `.` or of a plain number as labels (lld prints the
+  location counter, not the value, so assignments of other expressions are
+  counted as link-time constants and skipped), Arm mapping symbols (`$a`,
+  `$t`, `$d`, `$x`) skipped. The same reader takes the `/lldmap` file of
+  lld-link (relative virtual addresses, placed on a PE view by matching its
+  sections).
+- Arm armlink (Keil): local and global symbol tables, `Thumb Code` entries as
+  Thumb functions at the even address, data sizes, execution regions.
+- IAR ILINK: the entry list with long names on their own line, `'` digit
+  separators, global, local and weak (`Wk`) entries, Thumb functions on Arm
+  targets, linker-created entries as labels.
+- TI linkers (Arm, Arm Clang, MSP430, C2000, C6000, ARP32, PRU): the global
+  symbols sorted by address, kinds from the section allocation map (on C2000
+  from the sections of the symbol's own page), Thumb functions on Arm,
+  linker constants such as `__STACK_SIZE` skipped.
+
+### Symbol files and lists
+
+splat `symbol_addrs.txt` files give types, sizes, `rom:`/`segment:` overlays
+and `ignore:true`; decomp-toolkit `symbols.txt` files give sections, types,
+scopes, sizes and element types. One-symbol-per-line lists come in these
+layouts:
+
+- `address name` (n64sym)
+- `address [size] letter name` (`nm`, `nm -S` with or without the size column
+  on each line, `nm -C` with demangled names such as `ns::K::f(int) const` and
+  GCC clones such as `f(int) [clone .cold]`, `System.map`, `/proc/kallsyms`)
+- `name address [f|l]` (Ghidra ImportSymbolsScript)
+- `address,type,name` (Project64 `.sym`)
+
+### Address mapping
+
+The addresses can be taken as listed, moved from the map's preferred load
+address to the view's image base (a rebased PE), moved by the most common
+difference between equally named sections (a position-independent ELF loaded
+at another base), read as offsets from the image base, or moved by an offset
+you type. Each candidate is measured on a sample of up to 20,000 symbols: the
+share that lands in the view's segments and the share of functions that land
+in executable segments. Automatic mode applies a mapping only when it places
+at least half of the sample in the view, or at least 90% of the sampled
+functions (8 or more) in executable segments (a firmware image loaded
+without the RAM its map lists). Otherwise it applies nothing, and the report
+lists what was tried.
+
+### Symbols, functions and data variables
+
+Each address gets one symbol (functions, data and labels; global, weak and
+local bindings). A function is created at every code symbol that has none;
+Thumb functions go on the Thumb platform (from armlink, IAR and TI type
+columns, and from odd function addresses in lld maps and `nm` lists on a view
+that can hold Thumb code). A data variable is defined at every data symbol
+with a stated size or type where the view has none (an integer, float,
+character or string type, or a byte array). Mangled names are demangled with
+the demanglers Binary Ninja has, and names that are already demangled
+(`ns::K::f(int) const`) get a short name. Several names at one address are
+reported as aliases of one primary name.
+
+### Kept and replaced names
+
+Names you gave stay, and their addresses get one `Map Name Kept` tag.
+Imports and existing data variables stay as well. Names that analysis or the
+loader made are replaced unless `map_import.replaceAutoNames` is off. Names
+an earlier import applied, and that nobody changed since, are replaced by the
+names of a newer map (the iterative workflow of decompilation projects); a
+name you typed over one of them is yours and stays. Importing the same file
+again changes nothing.
+
+### Size limits and cancelling
+
+The file is read in 1 MiB windows with progress and Cancel (asked before
+every window, also inside very long lines); cancelling while changes are
+written undoes all of them. Files over 256 MiB, 16 million lines or 2 million
+symbols are refused with a message, lines over 65,536 characters are skipped
+and counted, and names are cut at 4096 characters.
 
 ## Installation
 
@@ -121,18 +141,11 @@ packages.
 
 The address dialog offers three choices:
 
-- **Automatic (closest fit)**: tries every mapping described above and
-  applies the one that fits, or nothing when none places half of the sampled
-  symbols (or nearly all sampled functions) in the view.
-- **As listed in the file**: takes the addresses as they are; symbols that
-  fall outside the view are counted and listed.
-- **Add an offset...**: asks for a hexadecimal offset (`0x1000`, `-0x1000`
-  or `1000h`) that is added to every address.
-
-The `segment:offset` entries of a Microsoft map without the `Rva+Base`
-column carry no address: in every mode they are placed through the view's
-sections, and no offset moves them; the choices above apply to the
-addresses the file states.
+| Choice | What it does |
+|---|---|
+| Automatic (closest fit) | Tries every mapping listed under Address mapping and applies the closest fit, or nothing when none meets the threshold given there. |
+| As listed in the file | Takes the addresses as they are; symbols that fall outside the view are counted and listed. |
+| Add an offset... | Asks for a hexadecimal offset (`0x1000`, `-0x1000` or `1000h`) that is added to every address. |
 
 The work runs as a background task with Cancel; one task runs per view at a
 time. The report shows the file's name, format, SHA-256, line and symbol
@@ -166,8 +179,8 @@ Formats that other tools read are recognized and declined with a pointer to
 them: Delphi and C++Builder detailed maps (Delphinja), CodeWarrior maps (the
 GameCube symbol map loader, or decomp-toolkit's `symbols.txt`) and x64dbg
 databases (x64dbgbinja). Open Watcom maps are recognized and declined. Symbol
-Map Import registers no debug-info parser, so it never applies the same map
-as Delphinja does.
+Map Import registers no debug-info parser of its own, so a Delphi map that
+Delphinja applies is not applied a second time.
 
 ### Scripting
 
@@ -184,11 +197,10 @@ state["imports"][-1]["sha256"], state["imports"][-1]["counts"]
 A second key, `map_import.names`, holds 8-byte digests of the (address,
 name) pairs imports applied, as raw bytes; it is how a later import tells
 the names it may update from names you gave. A digest only matches while
-the name it was made from is still at its address, so a name you type
-over an imported one is never replaced. The key keeps at most 4,000,000
-digests, those of the latest import first; when older ones no longer fit, or
-the key cannot be stored, the log and the report say so, and a later import
-keeps those names as yours.
+the name it was made from is still at its address. The key keeps at most
+4,000,000 digests, those of the latest import first; when older ones no
+longer fit, or the key cannot be stored, the log and the report say so, and a
+later import keeps those names as yours.
 
 The same import runs from a script or headless Binary Ninja through
 `run_import(bv, path, dry_run=False, offset=None, as_listed=False)` in the
@@ -213,7 +225,7 @@ The reading and planning in `map_import/core/` work without Binary Ninja
 |---|---|---|---|
 | `map_import.createFunctions` | Create functions | true | Create a function at every code symbol that has none (Thumb functions on the Thumb platform). |
 | `map_import.defineVariables` | Define data variables | true | Define a data variable at every data symbol with a stated size or type, where the view has none. |
-| `map_import.replaceAutoNames` | Replace automatic names | true | Replace names that analysis or the loader made; names you gave and imports are never replaced. |
+| `map_import.replaceAutoNames` | Replace automatic names | true | Replace names that analysis or the loader made. |
 | `map_import.includeLocalSymbols` | Import local symbols | true | Also import local (static) symbols, such as the Static symbols of a Microsoft map. |
 | `map_import.tagKeptNames` | Tag kept names | true | Tag every address whose own name was kept although the map names it differently. |
 | `map_import.demangle` | Demangle names | true | Demangle mangled names with the demanglers Binary Ninja has (the raw name is kept too). |
@@ -234,18 +246,18 @@ The reading and planning in `map_import/core/` work without Binary Ninja
   data page 1 decide a symbol's kind, but both land at the same addresses in
   the view. Overlays (splat `rom:`/`segment:` keys that differ at one
   address) are reported, not applied.
-- A Microsoft map without the `Rva+Base` column needs the view's section
-  names (or the same number of sections) to place its `segment:offset`
-  locations, and an offset you type does not move them.
+- In every address mode, a Microsoft map without the `Rva+Base` column needs
+  the view's section names (or the same number of sections) to place its
+  `segment:offset` locations, and an offset you type does not move them.
 - decomp-toolkit `symbols.txt` files of REL modules list section-relative
   addresses (`.text:0x00000000`); they are taken as absolute addresses, so
   only the main DOL's file is placed correctly.
 - Do not edit the view while an import is being applied: the run is one
   undo step, and Cancel (or Undo) also takes back changes made in the view
   during it.
-- Not read: Delphi and C++Builder maps, CodeWarrior maps, x64dbg databases,
-  Open Watcom maps, Borland 16-bit and NE maps, the native Dolphin and PCSX2
-  map formats, Apple ld64 maps, IDR maps and UniSymbol CSV files.
+- Besides the declined formats listed under Formats, Borland 16-bit and NE
+  maps, the native Dolphin and PCSX2 map formats, Apple ld64 maps, IDR maps
+  and UniSymbol CSV files are not read.
 - Demangling depends on the demanglers Binary Ninja has; names it does not
   demangle are applied as they are. Names longer than 1024 characters, or
   with more than 16 repeats of one character in a row or more than 256
@@ -288,8 +300,8 @@ Every map and list the tests read is generated by `tests/mapfixtures.py`;
 the repository holds no sample maps. A seeded fuzz test runs the whole
 pipeline on mutated maps, with and without format detection; each reader
 receives at least 2000 mutated inputs, and the symbol-list reader 2000 more
-per list layout. Scale tests feed every reader megabytes of hostile
-constructs (interleaved tables, repeated headings, padding, very long lines
+per list layout. Scale tests feed every reader hostile constructs of 1 to
+7 MB each (interleaved tables, repeated headings, padding, very long lines
 of format characters, long names shared by many symbols) and check
 functional limits (results, counts of the work done) and traced memory.
 CPU time depends on the machine, so the CPU-time bounds of the scale tests
