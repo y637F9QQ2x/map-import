@@ -289,7 +289,7 @@ def test_text_files_are_utf8_lf_without_bom():
 
 
 DATA_DIR = os.path.join(ROOT, "tests", "data")
-#: Signs of a machine's paths (home directories, user profiles, this workspace) that no shipped file may contain;
+#: Signs of a machine's own paths (home directories, user profiles, local folders) that no shipped file may contain;
 #: spelled in pieces so that this file does not match itself.
 MACHINE_PATHS = tuple(a + b for a, b in ((b"/ho", b"me/"), (b"/Us", b"ers/"), (b"/ro", b"ot/"), (b":\\Us", b"ers"),
                                          (b":/Us", b"ers"), (b"AppD", b"ata"), (b":/To", b"ols"),
